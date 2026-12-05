@@ -25,9 +25,9 @@ GitHub Actions should check locked builds, lint/type checks, migrations, unit/in
 ## Phase 8 staging restore & erasure-reconciliation runbook
 
 ### Release candidate identity
-- **Source revision**: `931813849885b020f5a608346ec610d9691d5054` (clean-checkout RC build for Phase 5–8)
+- **Source revision**: `728d7bac89b93037375bb848d02269a276e5cbf1` (clean-checkout RC build for Phase 5–8)
 - **Container images**:
-  - `sre-checkout-app:phase1` (`e2543ad3756b`, `sha256:e2543ad3756bfabb820c285dd730c15564360eeff3309647804a3feb774e990b`)
+  - `sre-checkout-app:phase1` (`45c832264c02`, `sha256:45c832264c0266fb3f38140c5d6f5e9114edd754d245aa942e5213c7bf64b35d`)
   - `postgres:16.8-alpine` (`sha256:3b057e1c2c6dfee60a30950096f3fab33be141dbb0fdd7af3d477083de94166c`)
   - `redis:7.4.2-alpine` (`sha256:02419de7eddf55aa5bcf49efb74e88fa8d931b4d77c07eff8a6b2144472b6952`)
   - `otel/opentelemetry-collector-contrib:0.123.0` (`sha256:e39311df1f3d941923c00da79ac7ba6269124a870ee87e3c3ad24d60f8aee4d2`)
@@ -77,7 +77,20 @@ GitHub Actions should check locked builds, lint/type checks, migrations, unit/in
 - Set `RESET_OUTBOX_ENABLED=0`, `PUBLIC_APP_URL=https://<public-host>`, `SMTP_HOST`, `SMTP_PORT` (`587` for `starttls` or `465` for `ssl`), `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, and `SMTP_TLS` via runtime secrets/environment (never in Git).
 - **SMTP outage handling**: `POST /api/v1/auth/password-reset/request` returns the same `200` generic message for known, unknown, and SMTP-outage cases (preventing account enumeration). Operators see a sanitized warning (`Password reset email delivery failed: <ExceptionType>`) in `api` logs with zero tokens, URLs, recipients, or credentials logged. Once SMTP recovers, the user retries `POST /api/v1/auth/password-reset/request` to receive a fresh 15-minute single-use link.
 
+### Clean-checkout Phase 8 verification results (`728d7bac89b93037375bb848d02269a276e5cbf1`)
+- **Retention automation** (`.venv/bin/python tests/test_phase8_retention.py`): `PASSED` — Pass 1 deleted `3` PostgreSQL logs (`1` retained), `3` acknowledged `checkout:logs:v1` entries (`2` retained, `1` pending), `0` unread `telemetry:deployments:v1` entries (`1` retained), `2` `checkout:quarantine` entries (`1` retained); Pass 2 idempotent (`0` deleted); expired pending entry reclaimed & persisted after worker restart; erasure ledger/checkpoint untouched.
+- **SMTP password-reset delivery** (`.venv/bin/python tests/test_phase8_reset_email.py`): `PASSED` — `RESET_OUTBOX_ENABLED=0` (`sre:test:reset_outbox` empty), identical `200` response for known/unknown emails, `2` SMTP deliveries captured via authenticated local capture, reset link built from `PUBLIC_APP_URL`, old password/pre-reset session/token reuse blocked, outage handled with sanitized operator log and zero secrets/tokens in `api` logs.
+- **Collector disk-spool recovery** (`.venv/bin/python tests/test_phase8_collector_spool.py`): `PASSED` — `queue_size: 1000` batches on `/state` (`capacity_reached=false`, batch queue depth not directly exported; `peak_spool_bytes=163840`), `api` outage `14.343 s` with `collector` recreated mid-outage, drain time `10.779 s`; `logs` (`25`/`25`), `metrics` (`25`/`25`), and `traces` (`25`/`25`) all persisted with `0` missing and `0` duplicates.
+
+### Release status
+| Area | Status | Notes |
+| --- | --- | --- |
+| Staging verification | Verified | Clean-checkout RC `728d7bac89b93037375bb848d02269a276e5cbf1` (`sre-checkout-app:phase1` `sha256:45c832264c0266fb3f38140c5d6f5e9114edd754d245aa942e5213c7bf64b35d`) passed retention, SMTP reset, and Collector disk-spool rehearsals. |
+| Real SMTP inbox delivery | Pending | Authenticated SMTP delivery verified against local capture; real inbox delivery awaits verified sender domain and provider credentials (`SMTP_HOST`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, `PUBLIC_APP_URL`). |
+| Backup expiration policy | Undecided | Telemetry TTLs (`7d` logs/quarantine, `24h` acked streams) are automated; encrypted backup/WAL expiration period remains undecided and excluded from telemetry cleanup. |
+| Deployment to target host | Pending | Local RC built and verified in isolated staging only; external publishing and target-host deployment remain separate actions. |
+
 ### Outstanding deployment decisions
 - **Backup expiration period**: Decide and implement off-host encrypted backup/WAL retention & expiration separately from telemetry TTLs.
 - **External email delivery**: Pending sender domain verification and real SMTP provider credentials (`SMTP_HOST`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, `PUBLIC_APP_URL`, `RESET_OUTBOX_ENABLED=0`).
-- **Collector disk-spool recovery**: Benchmark and document Collector persistent queue drain during prolonged `api` downtime on target hosting.
+- **Collector disk-spool recovery**: Benchmark Collector persistent queue drain under prolonged `api` downtime on target hosting.
