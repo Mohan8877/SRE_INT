@@ -130,14 +130,15 @@ def main():
         # Also emit 25 uniquely identified logs through the supported filelog path (/checkout/checkout.log)
         log_ids = [str(uuid4()) for _ in range(25)]
         log_writer = (
-            "import json, sys; from datetime import datetime, timezone; "
+            "import json, os, sys; from datetime import datetime, timezone; "
             "ids = json.loads(sys.argv[1]); "
             "ts = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%f000Z'); "
-            "open('/checkout/checkout.log', 'a').write(''.join(json.dumps({'timestamp': ts, 'message': f'payment went through (transaction_id: {i})'}) + '\\n' for i in ids))"
+            "open('/checkout/checkout.log', 'a').write(''.join(json.dumps({'timestamp': ts, 'message': f'payment went through (transaction_id: {i})'}) + '\\n' for i in ids)); "
+            "os.chmod('/checkout/checkout.log', 0o644)"
         )
         subprocess.run(
             [
-                "docker", "run", "--rm", "-v", f"{proj}_checkoutlogs:/checkout",
+                "docker", "run", "--rm", "-u", "0", "-v", f"{proj}_checkoutlogs:/checkout",
                 "sre-checkout-app:phase1", "python", "-c", log_writer, json.dumps(log_ids),
             ],
             check=True,
