@@ -7,6 +7,7 @@ import time
 from psycopg import OperationalError
 from psycopg.errors import ForeignKeyViolation
 from redis.exceptions import RedisError, ResponseError
+from .erasure import verify_reopen_gate
 from .log_intelligence import get_detector, score_log_shadow
 from .metric_intelligence import get_metric_bundle, score_metric_shadow
 from .shared import (
@@ -221,6 +222,7 @@ def ensure_groups():
 
 
 def run():
+    verify_reopen_gate()
     get_detector()
     get_metric_bundle()
     while True:

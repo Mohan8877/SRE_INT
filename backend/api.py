@@ -4,6 +4,7 @@ import os
 import re
 import secrets
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from uuid import UUID
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
@@ -32,7 +33,7 @@ from psycopg import OperationalError
 from pydantic import BaseModel, Field
 from redis.exceptions import RedisError
 
-from .erasure import purge_org_db, record_erasure
+from .erasure import purge_org_db, record_erasure, verify_reopen_gate
 from .shared import STREAM, database, queue, scope
 from .incident_intelligence import build_timeline, rank_root_causes
 from .shared import (
@@ -46,7 +47,13 @@ from .shared import (
     scope,
 )
 
-app = FastAPI(docs_url=None, redoc_url=None)
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    verify_reopen_gate()
+    yield
+
+
+app = FastAPI(docs_url=None, redoc_url=None, lifespan=lifespan)
 signer = URLSafeTimedSerializer(os.environ["SIGNING_KEY"])
 hasher = PasswordHasher()
 dummy_hash = hasher.hash(secrets.token_hex(16))
@@ -384,8 +391,13 @@ def delete_organization(org_id: UUID, request: Request):
         require_org_role(db, user, org_id, {"org_admin"})
         record_erasure(str(org_id), user, status="pending")
         counts = purge_org_db(db, org_id)
-    record_erasure(str(org_id), user, status="completed")
-    return {"deleted_org": str(org_id), "deleted_rows": sum(counts.values())}
+    done = record_erasure(str(org_id), user, status="completed")
+    return {
+        "deleted_org": str(org_id),
+        "deleted_rows": sum(counts.values()),
+        "erasure_seq": done["seq"],
+        "ledger_digest": done["entry_digest"],
+    }
 
 
 @app.post("/api/v1/orgs/{org_id}/projects", status_code=201)

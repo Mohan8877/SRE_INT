@@ -100,10 +100,12 @@ def main():
     model_enc = Path(f"/tmp/hl_models_{tag}.tar.gz.enc")
     model_dec = Path(f"/tmp/hl_models_{tag}.dec.tar.gz")
     model_restored = Path(f"/tmp/hl_models_restored_{tag}")
-    ledger_enc = Path(f"/tmp/hl_ledger_{tag}.jsonl.enc")
+    ledger_partial_enc = Path(f"/tmp/hl_ledger_partial_{tag}.jsonl.enc")
+    ledger_complete_enc = Path(f"/tmp/hl_ledger_complete_{tag}.jsonl.enc")
+    ckpt_enc = Path(f"/tmp/hl_ckpt_{tag}.json.enc")
 
     try:
-        # 1. Start Source Stack & create EraseTenant, CrashTenant, KeepTenant
+        # 1. Start Source Stack & create Erase1Tenant, Erase2Tenant, KeepTenant
         run_compose(env_src, "up", "-d", "--wait", "--wait-timeout", "120", "db", "redis", "seed", "api", "worker")
         wait_api()
 
@@ -123,11 +125,11 @@ def main():
             ).status_code == 200
             return r, h, svc, integ, lid
 
-        erase_r, h_erase, erase_svc, erase_integ, erase_lid = mk_tenant("Erase")
-        crash_r, h_crash, crash_svc, crash_integ, crash_lid = mk_tenant("Crash")
+        erase1_r, h_erase1, erase1_svc, erase1_integ, erase1_lid = mk_tenant("Erase1")
+        erase2_r, h_erase2, erase2_svc, erase2_integ, erase2_lid = mk_tenant("Erase2")
         keep_r, h_keep, keep_svc, keep_integ, keep_lid = mk_tenant("Keep")
 
-        for svc, h, lid in [(erase_svc, h_erase, erase_lid), (crash_svc, h_crash, crash_lid), (keep_svc, h_keep, keep_lid)]:
+        for svc, h, lid in [(erase1_svc, h_erase1, erase1_lid), (erase2_svc, h_erase2, erase2_lid), (keep_svc, h_keep, keep_lid)]:
             for _ in range(30):
                 if any(x["source_event_id"] == lid for x in client.get(f"/api/v1/services/{svc}/logs", headers=h).json()["items"]):
                     break
@@ -135,15 +137,15 @@ def main():
             else:
                 raise AssertionError(f"Log {lid} did not persist before backup")
 
-        # Archive incident report for EraseTenant
+        # Archive incident report for Erase1Tenant
         inc_id = str(uuid4())
         now_ns = time.time_ns()
         run_compose(
             env_src, "exec", "-T", "db", "psql", "-U", "postgres", "-d", "sre", "-c",
             f"INSERT INTO incidents(id,org,project,service,environment,title,severity,status,shadow_mode,healthy_streak,first_seen_ns,last_seen_ns) "
-            f"VALUES ('{inc_id}','{erase_r['org']}','{erase_r['project']}','{erase_svc}','{erase_integ['environment']}','HL incident','medium','resolved',true,3,{now_ns},{now_ns});",
+            f"VALUES ('{inc_id}','{erase1_r['org']}','{erase1_r['project']}','{erase1_svc}','{erase1_integ['environment']}','HL incident','medium','resolved',true,3,{now_ns},{now_ns});",
         )
-        erase_rep_id = client.post(f"/api/v1/incidents/{inc_id}/reports", headers=h_erase).json()["id"]
+        erase_rep_id = client.post(f"/api/v1/incidents/{inc_id}/reports", headers=h_erase1).json()["id"]
 
         # Take encrypted DB & model backups
         backup_time = datetime.now(timezone.utc).isoformat()
@@ -156,25 +158,33 @@ def main():
         enc_file(model_tar, model_enc, backup_pass)
         model_tar.unlink()
 
-        # 2. Delete EraseTenant (completed), simulate CrashTenant pending-only deletion, queue stale delivery
+        # 2. Queue stale delivery, then execute TWO accepted deletions after backup
         run_compose(env_src, "stop", "worker")
         stale_id = str(uuid4())
         assert client.post(
             "/api/v1/ingest/logs",
-            headers={"Authorization": f"Bearer {erase_integ['api_key']}"},
+            headers={"Authorization": f"Bearer {erase1_integ['api_key']}"},
             json={"service_name": "orders-api", "items": [{"source_event_id": stale_id, "event_ns": time.time_ns(), "body": "stale payload secret=TopSecretHostLoss", "severity": "INFO"}]},
         ).status_code == 200
         stale_raw = run_compose(env_src, "exec", "-T", "redis", "redis-cli", "-a", cfg["REDIS_PASS"], "--no-auth-warning", "--raw", "XRANGE", "checkout:logs:v1", "-", "+").stdout.decode()
         stale_event_json = next(line for line in stale_raw.splitlines() if stale_id in line)
 
-        assert client.delete(f"/api/v1/orgs/{erase_r['org']}", headers=h_erase).status_code == 200
-        # Simulate crash after writing pending erasure record for CrashTenant
-        with (erasure_src / "erasure_ledger.jsonl").open("a", encoding="utf-8") as lf:
-            lf.write(json.dumps({"org_id": crash_r["org"], "requested_at": datetime.now(timezone.utc).isoformat(), "requested_by": crash_r["org"], "status": "pending"}) + "\n")
+        # Accepted deletion 1
+        del1 = client.delete(f"/api/v1/orgs/{erase1_r['org']}", headers=h_erase1)
+        assert del1.status_code == 200
+        partial_checkpoint_time = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
+        enc_file(erasure_src / "erasure_ledger.jsonl", ledger_partial_enc, backup_pass)
 
-        # Encrypt/replicate ledger independently and destroy source host + original ledger mount
-        ledger_recovery_point = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
-        enc_file(erasure_src / "erasure_ledger.jsonl", ledger_enc, backup_pass)
+        # Accepted deletion 2
+        del2 = client.delete(f"/api/v1/orgs/{erase2_r['org']}", headers=h_erase2)
+        assert del2.status_code == 200
+        del2_json = del2.json()
+
+        # Encrypt/replicate complete ledger + independent checkpoint evidence and destroy source host
+        ckpt_data = json.loads((erasure_src / "erasure_checkpoint.json").read_text(encoding="utf-8"))
+        assert ckpt_data["max_seq"] == del2_json["erasure_seq"]
+        enc_file(erasure_src / "erasure_ledger.jsonl", ledger_complete_enc, backup_pass)
+        enc_file(erasure_src / "erasure_checkpoint.json", ckpt_enc, backup_pass)
         run_compose(env_src, "down", "--volumes")
         shutil.rmtree(erasure_src, ignore_errors=True)
 
@@ -189,26 +199,62 @@ def main():
         dump_dec.unlink()
         run_compose(env_res, "exec", "-T", "redis", "redis-cli", "-a", cfg["REDIS_PASS"], "--no-auth-warning", "XADD", "checkout:logs:v1", "*", "event", stale_event_json)
 
+        # Decrypt independent checkpoint evidence to recovered_checkpoint.json
+        dec_file(ckpt_enc, erasure_res / "recovered_checkpoint.json", backup_pass)
+        os.chmod(erasure_res / "recovered_checkpoint.json", 0o600)
+
         # Negative Gate 1: Missing ledger prevents reopening (exit 2)
-        miss_res = run_compose(env_res, "run", "--rm", "-e", f"PG_ADMIN={cfg['PG_ADMIN']}", "worker", "python", "-m", "backend.reconcile_erasures", "--backup-time", backup_time, check=False)
+        miss_res = run_compose(env_res, "run", "--rm", "-e", f"PG_ADMIN={cfg['PG_ADMIN']}", "worker", "python", "-m", "backend.reconcile_erasures", "--backup-time", backup_time, "--checkpoint-file", "/app/.local/erasures/recovered_checkpoint.json", check=False)
         assert miss_res.returncode == 2, f"Expected exit 2 for missing ledger, got {miss_res.returncode}"
 
-        # Decrypt recovered ledger onto fresh host mount
-        dec_file(ledger_enc, erasure_res / "erasure_ledger.jsonl", backup_pass)
+        # Negative Gate 2: Newer-than-backup ledger missing the second accepted deletion
+        dec_file(ledger_partial_enc, erasure_res / "erasure_ledger.jsonl", backup_pass)
         os.chmod(erasure_res / "erasure_ledger.jsonl", 0o600)
+        partial_res = run_compose(
+            env_res, "run", "--rm", "-e", f"PG_ADMIN={cfg['PG_ADMIN']}", "worker",
+            "python", "-m", "backend.reconcile_erasures",
+            "--backup-time", backup_time,
+            "--ledger-checkpoint", partial_checkpoint_time,
+            "--checkpoint-file", "/app/.local/erasures/recovered_checkpoint.json",
+            check=False,
+        )
+        assert partial_res.returncode == 2, f"Expected exit 2 for incomplete newer ledger, got {partial_res.returncode}"
 
-        # Negative Gate 2: Stale ledger checkpoint (< backup_time) prevents reopening (exit 2)
+        # Verify api and worker actually refuse to start after failed check
+        blocked_worker = run_compose(env_res, "run", "--rm", "--no-deps", "worker", "python", "-m", "backend.worker", check=False)
+        assert blocked_worker.returncode != 0, "Worker should refuse to start when reconcile gate is blocked"
+        blocked_api = run_compose(
+            env_res, "run", "--rm", "--no-deps", "api",
+            "uvicorn", "backend.api:app", "--host", "0.0.0.0", "--port", "8443", "--ssl-certfile", "/cert.pem", "--ssl-keyfile", "/key.pem",
+            check=False,
+        )
+        assert blocked_api.returncode != 0, "API should refuse to start when reconcile gate is blocked"
+
+        # Negative Gate 3: Stale ledger checkpoint (< backup_time) prevents reopening (exit 2)
+        dec_file(ledger_complete_enc, erasure_res / "erasure_ledger.jsonl", backup_pass)
+        os.chmod(erasure_res / "erasure_ledger.jsonl", 0o600)
         stale_ckpt = (datetime.fromisoformat(backup_time) - timedelta(minutes=5)).isoformat()
-        stale_res = run_compose(env_res, "run", "--rm", "-e", f"PG_ADMIN={cfg['PG_ADMIN']}", "worker", "python", "-m", "backend.reconcile_erasures", "--backup-time", backup_time, "--ledger-checkpoint", stale_ckpt, check=False)
+        stale_res = run_compose(
+            env_res, "run", "--rm", "-e", f"PG_ADMIN={cfg['PG_ADMIN']}", "worker",
+            "python", "-m", "backend.reconcile_erasures",
+            "--backup-time", backup_time,
+            "--ledger-checkpoint", stale_ckpt,
+            "--checkpoint-file", "/app/.local/erasures/recovered_checkpoint.json",
+            check=False,
+        )
         assert stale_res.returncode == 2, f"Expected exit 2 for stale ledger, got {stale_res.returncode}"
 
-        # 4. Positive reconciliation with valid ledger checkpoint (>= backup_time)
+        # 4. Positive reconciliation with complete ledger & independent checkpoint evidence
         rec1 = json.loads(
-            run_compose(env_res, "run", "--rm", "-e", f"PG_ADMIN={cfg['PG_ADMIN']}", "worker", "python", "-m", "backend.reconcile_erasures", "--backup-time", backup_time, "--ledger-checkpoint", ledger_recovery_point).stdout.decode()
+            run_compose(
+                env_res, "run", "--rm", "-e", f"PG_ADMIN={cfg['PG_ADMIN']}", "worker",
+                "python", "-m", "backend.reconcile_erasures",
+                "--backup-time", backup_time,
+                "--checkpoint-file", "/app/.local/erasures/recovered_checkpoint.json",
+            ).stdout.decode()
         )
-        assert rec1["db"][erase_r["org"]]["deleted_rows"] > 0
-        assert rec1["db"][crash_r["org"]]["deleted_rows"] > 0
-        assert rec1["db"][crash_r["org"]]["previously_status"] == "pending"
+        assert rec1["db"][erase1_r["org"]]["deleted_rows"] > 0
+        assert rec1["db"][erase2_r["org"]]["deleted_rows"] > 0
         assert rec1["scrubbed_stream_entries"] == 1
 
         quar = run_compose(env_res, "exec", "-T", "redis", "redis-cli", "-a", cfg["REDIS_PASS"], "--no-auth-warning", "XRANGE", "checkout:quarantine", "-", "+").stdout.decode()
@@ -238,9 +284,9 @@ def main():
         wait_api()
         total_s = round(time.perf_counter() - t_restore0, 3)
 
-        assert client.post("/api/v1/auth/login", json={"email": f"erase-{tag}@sre.local", "password": "StagePass!8"}).status_code == 401
-        assert client.post("/api/v1/auth/login", json={"email": f"crash-{tag}@sre.local", "password": "StagePass!8"}).status_code == 401
-        assert client.get(f"/api/v1/reports/{erase_rep_id}", headers=h_erase).status_code in (401, 404)
+        assert client.post("/api/v1/auth/login", json={"email": f"erase1-{tag}@sre.local", "password": "StagePass!8"}).status_code == 401
+        assert client.post("/api/v1/auth/login", json={"email": f"erase2-{tag}@sre.local", "password": "StagePass!8"}).status_code == 401
+        assert client.get(f"/api/v1/reports/{erase_rep_id}", headers=h_erase1).status_code in (401, 404)
 
         h_keep2 = {"Authorization": "Bearer " + client.post("/api/v1/auth/login", json={"email": f"keep-{tag}@sre.local", "password": "StagePass!8"}).json()["access_token"]}
         assert client.get(f"/api/v1/reports/{erase_rep_id}", headers=h_keep2).status_code == 404
@@ -249,8 +295,14 @@ def main():
 
         print(json.dumps({
             "backup_time": backup_time,
-            "ledger_recovery_point": ledger_recovery_point,
+            "partial_ledger_checkpoint": partial_checkpoint_time,
+            "ledger_recovery_point": ckpt_data["updated_at"],
+            "expected_seq": ckpt_data["max_seq"],
+            "expected_digest": ckpt_data["ledger_digest"],
             "missing_ledger_gate_exit": miss_res.returncode,
+            "partial_newer_ledger_gate_exit": partial_res.returncode,
+            "blocked_worker_exit": blocked_worker.returncode,
+            "blocked_api_exit": blocked_api.returncode,
             "stale_ledger_gate_exit": stale_res.returncode,
             "reconcile_pass": rec1,
             "total_restore_to_reopen_s": total_s,
@@ -262,7 +314,7 @@ def main():
         run_compose(env_res, "down", "--volumes", check=False)
         for d in (erasure_src, erasure_res, col_a, col_b, model_restored):
             shutil.rmtree(d, ignore_errors=True)
-        for f in (dump_raw, dump_enc, dump_dec, model_tar, model_enc, model_dec, ledger_enc):
+        for f in (dump_raw, dump_enc, dump_dec, model_tar, model_enc, model_dec, ledger_partial_enc, ledger_complete_enc, ckpt_enc):
             f.unlink(missing_ok=True)
 
 

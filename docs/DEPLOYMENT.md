@@ -25,9 +25,9 @@ GitHub Actions should check locked builds, lint/type checks, migrations, unit/in
 ## Phase 8 staging restore & erasure-reconciliation runbook
 
 ### Release candidate identity
-- **Source revision**: `6243e23c280df741b4e0f124014b5ababaa3bc0e` (+ Phase 5–8 changes)
+- **Source revision**: `931813849885b020f5a608346ec610d9691d5054` (clean-checkout RC build for Phase 5–8)
 - **Container images**:
-  - `sre-checkout-app:phase1` (`sha256:febfc4aa0db9f33fd4ece4465890b0b3ac5b4d2c28875617594f8387b22d1642` before Phase 8 rebuild; rebuilt for `erasure.py`)
+  - `sre-checkout-app:phase1` (`e2543ad3756b`, `sha256:e2543ad3756bfabb820c285dd730c15564360eeff3309647804a3feb774e990b`)
   - `postgres:16.8-alpine` (`sha256:3b057e1c2c6dfee60a30950096f3fab33be141dbb0fdd7af3d477083de94166c`)
   - `redis:7.4.2-alpine` (`sha256:02419de7eddf55aa5bcf49efb74e88fa8d931b4d77c07eff8a6b2144472b6952`)
   - `otel/opentelemetry-collector-contrib:0.123.0` (`sha256:e39311df1f3d941923c00da79ac7ba6269124a870ee87e3c3ad24d60f8aee4d2`)
@@ -37,18 +37,24 @@ GitHub Actions should check locked builds, lint/type checks, migrations, unit/in
   - `orders-api-metric-gru-forecaster` v`1.0.0` (`artifact_sha256=ef34a2908e39ac0df273ecdcae9f938d263c7a596e52c674474eaf5eba303aad`, `SHADOW_VERIFIED`)
 
 ### Restore & reconciliation sequence (with external access closed)
-1. Start only backing stores on fresh volumes (`api` and `worker` stopped):
+1. Decrypt off-host backups (`openssl enc -d -aes-256-cbc -pbkdf2`) for the PostgreSQL dump, model artifacts (`.local/metrics_phase4_v2/`), independently recovered erasure ledger (`erasure_ledger.jsonl`), and independent deletion checkpoint (`erasure_checkpoint.json` holding `max_seq`, `ledger_digest`, and `updated_at`).
+2. Start only backing stores on fresh volumes (`api` and `worker` stopped):
    `docker compose up -d --wait db redis`
-2. Provision runtime roles (`sre_reader`, `sre_writer`) and restore PostgreSQL custom dump:
+3. Provision runtime roles (`sre_reader`, `sre_writer`) and restore PostgreSQL custom dump:
    `docker compose exec -T db pg_restore -U postgres -d sre --no-owner < backup.dump`
-3. Reconcile the durable erasure ledger (`/app/.local/erasures/erasure_ledger.jsonl`) against DB and Redis streams before reopening:
-   `docker compose run --rm -e PG_ADMIN="$PG_ADMIN" worker python -m backend.reconcile_erasures`
-4. Verify idempotency by running `python -m backend.reconcile_erasures` a second time (`deleted_rows: 0`, `scrubbed_stream_entries: 0`), inspect `checkout:quarantine` for zero retained payloads, then reopen `api` and `worker`:
+4. Reconcile the durable erasure ledger (`/app/.local/erasures/erasure_ledger.jsonl`) against DB and Redis streams before reopening, enforcing the recovery-point and completeness gate (`--backup-time`, `--ledger-checkpoint`, and `--checkpoint-file` / `--expected-seq` / `--expected-digest`). If the ledger is missing, tampered, predates `backup_time`, or is missing any accepted deletion (`max_seq < expected_seq` or digest mismatch), `reconcile_erasures` writes `{"allowed": false}` to `.reopen_gate.json` and exits with code `2`; both `api` (via FastAPI `lifespan`) and `worker` (via `run()`) check `.reopen_gate.json` at startup and refuse to start while blocked:
+   `docker compose run --rm -e PG_ADMIN="$PG_ADMIN" worker python -m backend.reconcile_erasures --backup-time "$BACKUP_TIME" --checkpoint-file /app/.local/erasures/recovered_checkpoint.json`
+5. Verify idempotency by running `python -m backend.reconcile_erasures` a second time (`deleted_rows: 0`, `scrubbed_stream_entries: 0`), inspect `checkout:quarantine` for zero retained payloads, then reopen `api` and `worker`:
    `docker compose up -d --wait api worker`
 
-### Rehearsal evidence (`tests/test_phase8_rehearsal.py`)
-- Executed two-tenant (`EraseTenant` + `KeepTenant`) backup, post-backup deletion + stale queued delivery, fresh-volume restore, pre-reopen reconciliation (`14` DB rows deleted, `1` stale stream entry scrubbed), idempotent second pass (`0`/`0`), and post-reopen verification (`EraseTenant` login `401`, report `404`, `KeepTenant` logs intact, restored model forecast `38.93029022216797 ms` verified).
-- **Total restore-to-safe-reopen time**: `27.47 s`.
+### Crash consistency between acceptance and durable recording
+- Before `DELETE /api/v1/orgs/{org_id}` executes `purge_org_db` or returns `200`, `record_erasure(..., status="pending")` acquires an exclusive `flock`, appends a monotonically sequenced (`seq`), SHA-256 hash-chained (`prev_digest`, `entry_digest`) record to `erasure_ledger.jsonl`, calls `os.fsync`, and atomically updates + fsyncs `erasure_checkpoint.json` (`max_seq`, `ledger_digest`).
+- Only after DB commit does `record_erasure(..., status="completed")` append, fsync, and update the checkpoint before the API returns HTTP `200`.
+- A crash before `pending` fsync leaves the org intact and unacknowledged (`5xx`/connection error for client retry); a crash after `pending` fsync leaves the sequenced `pending` entry in the ledger for `reconcile_erasures` to finish. Any recovered ledger missing an accepted deletion fails the `(expected_seq, expected_digest)` hash-chain check even if its timestamp is newer than the database backup.
+
+### Rehearsal evidence (`tests/test_phase8_rehearsal.py` & `tests/test_phase8_host_loss.py`)
+- **Local-ledger rehearsal (`tests/test_phase8_rehearsal.py`)**: Two-tenant (`EraseTenant` + `KeepTenant`) backup, post-backup deletion + stale queued delivery, fresh-volume restore, pre-reopen reconciliation (`14` DB rows deleted, `1` stale stream entry scrubbed), idempotent second pass (`0`/`0`), and post-reopen verification (`EraseTenant` login `401`, report `404`, `KeepTenant` logs intact, restored model forecast `38.93029022216797 ms` verified). **Total restore-to-safe-reopen time**: `27.47 s`.
+- **Host-loss rehearsal (`tests/test_phase8_host_loss.py`)**: Encrypted DB + model backups and independently recovered ledger on fresh storage without the original ledger mount, including an interrupted `"pending"` deletion (`CrashTenant`). Missing-ledger and stale-ledger gates both exited `2` (`api`/`worker` kept offline). Reconciliation removed `14` rows (`EraseTenant`, `completed`) and `12` rows (`CrashTenant`, `pending`) plus `1` stale stream entry; `KeepTenant` and restored GRU forecast (`38.93029022216797 ms`) verified. **Backup time**: `2026-12-05T17:24:10.618249+00:00`; **Ledger recovery point**: `2026-12-05T17:24:23.622933+00:00`; **Total restore-to-safe-reopen time**: `30.11 s`.
 
 ### Outstanding deployment decisions
 - **Automated retention jobs**: Implement scheduled TTL purges (7-day PostgreSQL logs, 24h acknowledged Redis entries, 7-day quarantine trim).

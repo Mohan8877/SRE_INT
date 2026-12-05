@@ -1,5 +1,7 @@
 """Durable, minimal, retryable tenant erasure ledger and DB/stream reconciliation."""
 
+import fcntl
+import hashlib
 import json
 import os
 from datetime import datetime, timezone
@@ -26,33 +28,175 @@ def get_ledger_path(override: Path | None = None) -> Path:
     return override or Path(os.getenv("ERASURE_LEDGER_PATH", "/app/.local/erasures/erasure_ledger.jsonl"))
 
 
-def record_erasure(
-    org_id: str,
-    requested_by: str,
-    status: str = "pending",
-    ledger_path: Path | None = None,
-) -> dict:
-    """Append a minimal, fsynced erasure record (no PII or payloads)."""
-    path = get_ledger_path(ledger_path)
+def get_checkpoint_path(override: Path | None = None) -> Path:
+    return override or Path(
+        os.getenv("ERASURE_CHECKPOINT_PATH", str(get_ledger_path().parent / "erasure_checkpoint.json"))
+    )
+
+
+def get_reopen_gate_path(override: Path | None = None) -> Path:
+    return override or Path(
+        os.getenv("ERASURE_GATE_PATH", str(get_ledger_path().parent / ".reopen_gate.json"))
+    )
+
+
+def _canonical_digest(payload: dict) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _write_json_atomic(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(path.parent, 0o700)
     except OSError:
         pass
-    entry = {
-        "org_id": str(org_id),
-        "requested_at": datetime.now(timezone.utc).isoformat(),
-        "requested_by": str(requested_by),
-        "status": status,
-    }
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
-    fd = os.open(path, flags, 0o600)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        os.write(fd, (json.dumps(entry) + "\n").encode("utf-8"))
+        os.write(fd, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
         os.fsync(fd)
     finally:
         os.close(fd)
+    os.replace(tmp, path)
+
+
+def write_reopen_gate(
+    allowed: bool,
+    reason: str = "",
+    max_seq: int = 0,
+    ledger_digest: str = "",
+    gate_path: Path | None = None,
+) -> dict:
+    payload = {
+        "allowed": bool(allowed),
+        "reason": reason,
+        "max_seq": max_seq,
+        "ledger_digest": ledger_digest,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _write_json_atomic(get_reopen_gate_path(gate_path), payload)
+    return payload
+
+
+def verify_reopen_gate(gate_path: Path | None = None) -> None:
+    path = get_reopen_gate_path(gate_path)
+    required = os.getenv("REQUIRE_RECONCILE_GATE", "0") == "1"
+    if not path.exists():
+        if required:
+            raise RuntimeError(f"Refusing startup: erasure reconcile gate missing at {path}")
+        return
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not data.get("allowed"):
+        raise RuntimeError(f"Refusing startup: erasure reconcile gate blocked ({data.get('reason', 'unverified')})")
+
+
+def record_erasure(
+    org_id: str,
+    requested_by: str,
+    status: str = "pending",
+    ledger_path: Path | None = None,
+    checkpoint_path: Path | None = None,
+) -> dict:
+    """Append a minimal, sequenced, hash-chained, fsynced erasure record (no PII or payloads)."""
+    path = get_ledger_path(ledger_path)
+    ckpt_path = get_checkpoint_path(checkpoint_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    flags = os.O_RDWR | os.O_CREAT
+    fd = os.open(path, flags, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.lseek(fd, 0, os.SEEK_SET)
+        chunks = []
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            chunks.append(buf)
+        existing_text = b"".join(chunks).decode("utf-8")
+        last_seq = 0
+        prev_digest = "0" * 64
+        for line in existing_text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            item = json.loads(line)
+            last_seq = int(item["seq"])
+            prev_digest = item["entry_digest"]
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        core = {
+            "seq": last_seq + 1,
+            "prev_digest": prev_digest,
+            "org_id": str(org_id),
+            "requested_at": now_iso,
+            "requested_by": str(requested_by),
+            "status": status,
+        }
+        entry = {**core, "entry_digest": _canonical_digest(core)}
+        os.lseek(fd, 0, os.SEEK_END)
+        os.write(fd, (json.dumps(entry) + "\n").encode("utf-8"))
+        os.fsync(fd)
+
+        prev_ckpt = {}
+        if ckpt_path.exists():
+            try:
+                prev_ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                prev_ckpt = {}
+        ckpt_data = {
+            "max_seq": entry["seq"],
+            "ledger_digest": entry["entry_digest"],
+            "last_accepted_seq": entry["seq"] if status == "pending" else prev_ckpt.get("last_accepted_seq", entry["seq"]),
+            "last_accepted_at": now_iso if status == "pending" else prev_ckpt.get("last_accepted_at", now_iso),
+            "updated_at": now_iso,
+        }
+        _write_json_atomic(ckpt_path, ckpt_data)
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
     return entry
+
+
+def verify_ledger_chain(ledger_path: Path | None = None) -> tuple[list[dict], int, str]:
+    """Verify monotonic sequence numbers and SHA-256 hash chain over the erasure ledger."""
+    path = get_ledger_path(ledger_path)
+    if not path.exists():
+        raise RuntimeError(f"Refusing reopen: erasure ledger missing at {path}")
+    entries: list[dict] = []
+    expected_seq = 1
+    expected_prev = "0" * 64
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        item = json.loads(line)
+        seq = item.get("seq")
+        if seq != expected_seq:
+            raise RuntimeError(f"Refusing reopen: erasure ledger sequence gap/mismatch (expected {expected_seq}, got {seq})")
+        if item.get("prev_digest") != expected_prev:
+            raise RuntimeError(f"Refusing reopen: erasure ledger prev_digest mismatch at seq {seq}")
+        core = {
+            "seq": item["seq"],
+            "prev_digest": item["prev_digest"],
+            "org_id": item["org_id"],
+            "requested_at": item["requested_at"],
+            "requested_by": item["requested_by"],
+            "status": item["status"],
+        }
+        expected_digest = _canonical_digest(core)
+        if item.get("entry_digest") != expected_digest:
+            raise RuntimeError(f"Refusing reopen: erasure ledger entry_digest mismatch at seq {seq}")
+        entries.append(item)
+        expected_seq += 1
+        expected_prev = expected_digest
+    return entries, len(entries), expected_prev
 
 
 def load_erasure_states(ledger_path: Path | None = None) -> dict[str, dict]:
