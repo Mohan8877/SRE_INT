@@ -32,6 +32,7 @@ from psycopg import OperationalError
 from pydantic import BaseModel, Field
 from redis.exceptions import RedisError
 
+from .erasure import purge_org_db, record_erasure
 from .shared import STREAM, database, queue, scope
 from .incident_intelligence import build_timeline, rank_root_causes
 from .shared import (
@@ -67,16 +68,30 @@ def token(request):
 
 def actor(request):
     try:
-        return signer.loads(token(request), salt="access", max_age=900)
+        payload = signer.loads(token(request), salt="access", max_age=900)
     except BadSignature:
         raise HTTPException(401)
+    if isinstance(payload, dict):
+        sub, sid = payload.get("sub"), payload.get("sid")
+        if not sub or not sid:
+            raise HTTPException(401)
+        with database() as db:
+            alive = db.execute(
+                "SELECT 1 FROM sessions WHERE id=%s AND actor=%s AND expiry>now()",
+                (sid, sub),
+            ).fetchone()
+            if not alive:
+                raise HTTPException(401)
+        return sub
+    return payload
 
 
 def issue(db, user, response):
     refresh = secrets.token_urlsafe(32)
+    sid = uuid4()
     db.execute(
-        "INSERT INTO sessions VALUES (%s,%s,now()+interval '8 hours')",
-        (digest(refresh), user),
+        "INSERT INTO sessions(digest,actor,expiry,id) VALUES (%s,%s,now()+interval '8 hours',%s)",
+        (digest(refresh), user, sid),
     )
     response.set_cookie(
         "session",
@@ -87,7 +102,7 @@ def issue(db, user, response):
         path="/api/v1/auth",
         max_age=28800,
     )
-    return {"access_token": signer.dumps(str(user), salt="access")}
+    return {"access_token": signer.dumps({"sub": str(user), "sid": str(sid)}, salt="access")}
 
 
 class Login(BaseModel):
@@ -110,6 +125,41 @@ def login(data: Login, response: Response):
         return issue(db, row["id"], response)
 
 
+class RegisterOrg(BaseModel):
+    organization_name: str = Field(min_length=1, max_length=128)
+    email: str = Field(max_length=254)
+    password: str = Field(min_length=6, max_length=512)
+
+
+@app.post("/api/v1/auth/register-org", status_code=201)
+def register_org(body: RegisterOrg, response: Response):
+    email = body.email.strip().lower()
+    org_name = body.organization_name.strip()
+    with database() as db:
+        if db.execute("SELECT 1 FROM accounts WHERE email=%s", (email,)).fetchone():
+            raise HTTPException(409, "Account already exists.")
+        org_id, proj_id, actor_id = uuid4(), uuid4(), uuid4()
+        db.execute("INSERT INTO organizations(id,name) VALUES (%s,%s)", (org_id, org_name))
+        db.execute("INSERT INTO projects(org,id,name) VALUES (%s,%s,%s)", (org_id, proj_id, "Default Project"))
+        db.execute("INSERT INTO telemetry_quotas(org,project) VALUES (%s,%s)", (org_id, proj_id))
+        db.execute(
+            "INSERT INTO accounts(id,email,password_hash) VALUES (%s,%s,%s)",
+            (actor_id, email, hasher.hash(body.password)),
+        )
+        db.execute(
+            "INSERT INTO memberships(actor,org,role) VALUES (%s,%s,'org_admin')",
+            (actor_id, org_id),
+        )
+        tok = issue(db, actor_id, response)
+        return {
+            **tok,
+            "org": str(org_id),
+            "organization": org_name,
+            "project": str(proj_id),
+            "email": email,
+        }
+
+
 @app.post("/api/v1/auth/{action}")
 def session(action: str, request: Request, response: Response):
     if action not in ("refresh", "logout"):
@@ -129,8 +179,72 @@ def session(action: str, request: Request, response: Response):
         return issue(db, row["actor"], response)
 
 
-grants = """SELECT g.org,g.project,g.service,s.name,o.name AS organization
-            FROM grants g JOIN services s ON s.id=g.service JOIN organizations o ON o.id=g.org
+class PasswordResetRequest(BaseModel):
+    email: str = Field(max_length=254)
+
+
+@app.post("/api/v1/auth/password-reset/request")
+def request_password_reset(body: PasswordResetRequest):
+    email = body.email.strip().lower()
+    with database() as db:
+        acct = db.execute("SELECT id FROM accounts WHERE email=%s", (email,)).fetchone()
+        if acct:
+            raw_token = secrets.token_urlsafe(32)
+            db.execute(
+                """INSERT INTO password_reset_tokens(digest,actor,expires_at)
+                VALUES (%s,%s,now()+interval '15 minutes')""",
+                (digest(raw_token), acct["id"]),
+            )
+            if os.getenv("RESET_OUTBOX_ENABLED", "0") == "1":
+                reset_url = f"{os.environ['UI_ORIGIN']}/?reset_token={raw_token}"
+                queue.rpush(
+                    "sre:test:reset_outbox",
+                    json.dumps({"email": email, "token": raw_token, "url": reset_url}),
+                )
+    return {"ok": True, "message": "If an account exists, a reset link has been delivered."}
+
+
+class PasswordResetConfirm(BaseModel):
+    token: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=6, max_length=512)
+
+
+@app.post("/api/v1/auth/password-reset/confirm")
+def confirm_password_reset(body: PasswordResetConfirm):
+    with database() as db:
+        row = db.execute(
+            """UPDATE password_reset_tokens SET used_at=now()
+            WHERE digest=%s AND used_at IS NULL AND expires_at>now()
+            RETURNING actor""",
+            (digest(body.token),),
+        ).fetchone()
+        if not row:
+            raise HTTPException(400, "Invalid, expired, or already used reset token.")
+        db.execute(
+            "UPDATE accounts SET password_hash=%s WHERE id=%s",
+            (hasher.hash(body.new_password), row["actor"]),
+        )
+        db.execute("DELETE FROM sessions WHERE actor=%s", (row["actor"],))
+    return {"ok": True}
+
+
+@app.post("/api/v1/auth/sessions/revoke-all")
+def revoke_all_sessions(request: Request, response: Response):
+    user = actor(request)
+    with database() as db:
+        db.execute("DELETE FROM sessions WHERE actor=%s", (user,))
+    response.delete_cookie("session", path="/api/v1/auth")
+    return {"ok": True}
+
+
+VALID_ROLES = {"org_admin", "sre_engineer", "developer", "viewer"}
+
+grants = """SELECT g.org,g.project,p.name AS project_name,g.service,s.name,o.name AS organization,m.role
+            FROM grants g
+            JOIN services s ON s.id=g.service
+            JOIN projects p ON p.org=g.org AND p.id=g.project
+            JOIN organizations o ON o.id=g.org
+            JOIN memberships m ON m.actor=g.actor AND m.org=g.org
             WHERE g.actor=%s"""
 
 
@@ -139,6 +253,43 @@ def require_service(db, user: str, service: UUID):
     if not allowed:
         raise HTTPException(404)
     scope(db, allowed)
+    return allowed
+
+
+def require_org_role(db, user: str, org: UUID, allowed_roles: set[str]):
+    row = db.execute(
+        """SELECT m.org, m.role, o.name AS organization
+        FROM memberships m JOIN organizations o ON o.id=m.org
+        WHERE m.actor=%s AND m.org=%s""",
+        (user, org),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404)
+    if row["role"] not in allowed_roles:
+        raise HTTPException(403, "Insufficient role permissions.")
+    return row
+
+
+def require_project_role(db, user: str, project_id: UUID, allowed_roles: set[str]):
+    row = db.execute(
+        """SELECT p.org, p.id AS project, p.name AS project_name, m.role, o.name AS organization
+        FROM projects p
+        JOIN memberships m ON m.org=p.org
+        JOIN organizations o ON o.id=p.org
+        WHERE m.actor=%s AND p.id=%s""",
+        (user, project_id),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404)
+    if row["role"] not in allowed_roles:
+        raise HTTPException(403, "Insufficient role permissions.")
+    return row
+
+
+def require_service_role(db, user: str, service: UUID, allowed_roles: set[str]):
+    allowed = require_service(db, user, service)
+    if allowed["role"] not in allowed_roles:
+        raise HTTPException(403, "Insufficient role permissions.")
     return allowed
 
 
@@ -198,6 +349,252 @@ def paged_query(
     return {"items": page, "next_cursor": following}
 
 
+@app.get("/api/v1/auth/me")
+def me(request: Request):
+    user = actor(request)
+    with database() as db:
+        acct = db.execute("SELECT id::text AS actor, email FROM accounts WHERE id=%s", (user,)).fetchone()
+        if not acct:
+            raise HTTPException(401)
+        memberships = db.execute(
+            """SELECT m.org::text AS org, o.name AS organization, m.role
+            FROM memberships m JOIN organizations o ON o.id=m.org
+            WHERE m.actor=%s ORDER BY o.name""",
+            (user,),
+        ).fetchall()
+        projects = db.execute(
+            """SELECT p.org::text AS org, o.name AS organization, p.id::text AS project, p.name, m.role
+            FROM projects p
+            JOIN memberships m ON m.org=p.org
+            JOIN organizations o ON o.id=p.org
+            WHERE m.actor=%s ORDER BY o.name, p.name""",
+            (user,),
+        ).fetchall()
+        return {"actor": acct["actor"], "email": acct["email"], "memberships": memberships, "projects": projects}
+
+
+class CreateProject(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+
+
+@app.delete("/api/v1/orgs/{org_id}")
+def delete_organization(org_id: UUID, request: Request):
+    user = actor(request)
+    with database() as db:
+        require_org_role(db, user, org_id, {"org_admin"})
+        record_erasure(str(org_id), user, status="pending")
+        counts = purge_org_db(db, org_id)
+    record_erasure(str(org_id), user, status="completed")
+    return {"deleted_org": str(org_id), "deleted_rows": sum(counts.values())}
+
+
+@app.post("/api/v1/orgs/{org_id}/projects", status_code=201)
+def create_project(org_id: UUID, body: CreateProject, request: Request):
+    user = actor(request)
+    with database() as db:
+        require_org_role(db, user, org_id, {"org_admin"})
+        project_id = uuid4()
+        db.execute("INSERT INTO projects(org,id,name) VALUES (%s,%s,%s)", (org_id, project_id, body.name.strip()))
+        db.execute("INSERT INTO telemetry_quotas(org,project) VALUES (%s,%s)", (org_id, project_id))
+        return {"org": str(org_id), "project": str(project_id), "name": body.name.strip()}
+
+
+@app.get("/api/v1/orgs/{org_id}/members")
+def list_members(org_id: UUID, request: Request):
+    user = actor(request)
+    with database() as db:
+        require_org_role(db, user, org_id, {"org_admin", "sre_engineer"})
+        rows = db.execute(
+            """SELECT a.id::text AS actor, a.email, m.role
+            FROM memberships m JOIN accounts a ON a.id=m.actor
+            WHERE m.org=%s ORDER BY a.email""",
+            (org_id,),
+        ).fetchall()
+        return {"items": rows}
+
+
+class UpsertMember(BaseModel):
+    email: str = Field(max_length=254)
+    role: str
+    password: str | None = Field(default=None, min_length=6, max_length=512)
+
+
+@app.post("/api/v1/orgs/{org_id}/members", status_code=201)
+def upsert_member(org_id: UUID, body: UpsertMember, request: Request):
+    if body.role not in VALID_ROLES:
+        raise HTTPException(400, "Invalid role.")
+    user = actor(request)
+    email = body.email.strip().lower()
+    with database() as db:
+        require_org_role(db, user, org_id, {"org_admin"})
+        acct = db.execute("SELECT id FROM accounts WHERE email=%s", (email,)).fetchone()
+        if not acct:
+            if not body.password:
+                raise HTTPException(400, "Password required for new account.")
+            acct_id = uuid4()
+            db.execute(
+                "INSERT INTO accounts(id,email,password_hash) VALUES (%s,%s,%s)",
+                (acct_id, email, hasher.hash(body.password)),
+            )
+        else:
+            acct_id = acct["id"]
+        db.execute(
+            """INSERT INTO memberships(actor,org,role) VALUES (%s,%s,%s)
+            ON CONFLICT (actor,org) DO UPDATE SET role=EXCLUDED.role""",
+            (acct_id, org_id, body.role),
+        )
+        return {"actor": str(acct_id), "org": str(org_id), "email": email, "role": body.role}
+
+
+class GrantService(BaseModel):
+    email: str = Field(max_length=254)
+    service: UUID
+
+
+@app.post("/api/v1/projects/{project_id}/grants", status_code=201)
+def add_grant(project_id: UUID, body: GrantService, request: Request):
+    user = actor(request)
+    email = body.email.strip().lower()
+    with database() as db:
+        proj = require_project_role(db, user, project_id, {"org_admin"})
+        member = db.execute(
+            """SELECT a.id FROM accounts a
+            JOIN memberships m ON m.actor=a.id
+            WHERE a.email=%s AND m.org=%s""",
+            (email, proj["org"]),
+        ).fetchone()
+        if not member:
+            raise HTTPException(404, "Member not found in organization.")
+        svc = db.execute(
+            "SELECT id FROM services WHERE org=%s AND project=%s AND id=%s",
+            (proj["org"], project_id, body.service),
+        ).fetchone()
+        if not svc:
+            raise HTTPException(404, "Service not found in project.")
+        db.execute(
+            "INSERT INTO grants(actor,org,project,service) VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+            (member["id"], proj["org"], project_id, body.service),
+        )
+        return {"actor": str(member["id"]), "email": email, "project": str(project_id), "service": str(body.service)}
+
+
+@app.delete("/api/v1/projects/{project_id}/grants/{actor_id}/{service_id}")
+def remove_grant(project_id: UUID, actor_id: UUID, service_id: UUID, request: Request):
+    user = actor(request)
+    with database() as db:
+        proj = require_project_role(db, user, project_id, {"org_admin"})
+        db.execute(
+            "DELETE FROM grants WHERE actor=%s AND org=%s AND project=%s AND service=%s",
+            (actor_id, proj["org"], project_id, service_id),
+        )
+        return {"ok": True}
+
+
+@app.get("/api/v1/projects/{project_id}/settings")
+def get_project_settings(project_id: UUID, request: Request):
+    user = actor(request)
+    with database() as db:
+        proj = require_project_role(db, user, project_id, VALID_ROLES)
+        quota = db.execute(
+            "SELECT max_events_per_minute, max_queue_depth FROM telemetry_quotas WHERE org=%s AND project=%s",
+            (proj["org"], project_id),
+        ).fetchone() or {"max_events_per_minute": 6000, "max_queue_depth": 10000}
+        if proj["role"] in ("org_admin", "sre_engineer"):
+            svc_rows = db.execute(
+                "SELECT id::text AS service, name FROM services WHERE org=%s AND project=%s ORDER BY name",
+                (proj["org"], project_id),
+            ).fetchall()
+        else:
+            svc_rows = db.execute(
+                """SELECT s.id::text AS service, s.name FROM services s
+                JOIN grants g ON g.org=s.org AND g.project=s.project AND g.service=s.id
+                WHERE g.actor=%s AND s.org=%s AND s.project=%s ORDER BY s.name""",
+                (user, proj["org"], project_id),
+            ).fetchall()
+        svc_ids = [r["service"] for r in svc_rows]
+        integrations = (
+            db.execute(
+                """SELECT i.id::text AS integration, i.service::text AS service, s.name AS service_name,
+                i.environment::text AS environment,
+                (SELECT count(*) FROM keys k WHERE k.integration=i.id AND NOT k.revoked AND k.expires_at>now()) AS active_keys
+                FROM integrations i JOIN services s ON s.id=i.service
+                WHERE i.org=%s AND i.project=%s AND i.service = ANY(%s::uuid[])
+                ORDER BY s.name, i.id""",
+                (proj["org"], project_id, svc_ids),
+            ).fetchall()
+            if svc_ids
+            else []
+        )
+        return {
+            "org": str(proj["org"]),
+            "organization": proj["organization"],
+            "project": str(proj["project"]),
+            "name": proj["project_name"],
+            "role": proj["role"],
+            "max_events_per_minute": quota["max_events_per_minute"],
+            "max_queue_depth": quota["max_queue_depth"],
+            "services": svc_rows,
+            "integrations": integrations,
+        }
+
+
+class ProjectSettingsUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    max_events_per_minute: int = Field(ge=1, le=1000000)
+    max_queue_depth: int = Field(ge=10, le=100000)
+
+
+@app.put("/api/v1/projects/{project_id}/settings")
+def update_project_settings(project_id: UUID, body: ProjectSettingsUpdate, request: Request):
+    user = actor(request)
+    with database() as db:
+        proj = require_project_role(db, user, project_id, {"org_admin"})
+        db.execute(
+            "UPDATE projects SET name=%s WHERE org=%s AND id=%s",
+            (body.name.strip(), proj["org"], project_id),
+        )
+        db.execute(
+            """INSERT INTO telemetry_quotas(org,project,max_events_per_minute,max_queue_depth)
+            VALUES (%s,%s,%s,%s)
+            ON CONFLICT (org,project) DO UPDATE
+            SET max_events_per_minute=EXCLUDED.max_events_per_minute,
+                max_queue_depth=EXCLUDED.max_queue_depth""",
+            (proj["org"], project_id, body.max_events_per_minute, body.max_queue_depth),
+        )
+        return {
+            "project": str(project_id),
+            "name": body.name.strip(),
+            "max_events_per_minute": body.max_events_per_minute,
+            "max_queue_depth": body.max_queue_depth,
+        }
+
+
+@app.post("/api/v1/integrations/{integration_id}/rotate")
+def rotate_integration_key(integration_id: UUID, request: Request):
+    user = actor(request)
+    with database() as db:
+        row = db.execute("SELECT service FROM integrations WHERE id=%s", (integration_id,)).fetchone()
+        if not row:
+            raise HTTPException(404)
+        require_service_role(db, user, row["service"], {"org_admin", "sre_engineer"})
+        db.execute("UPDATE keys SET revoked=true WHERE integration=%s AND NOT revoked", (integration_id,))
+        raw_key = "sre_" + secrets.token_urlsafe(32)
+        db.execute("INSERT INTO keys(digest,integration) VALUES (%s,%s)", (digest(raw_key), integration_id))
+        return {"integration": str(integration_id), "api_key": raw_key}
+
+
+@app.post("/api/v1/integrations/{integration_id}/revoke")
+def revoke_integration_key(integration_id: UUID, request: Request):
+    user = actor(request)
+    with database() as db:
+        row = db.execute("SELECT service FROM integrations WHERE id=%s", (integration_id,)).fetchone()
+        if not row:
+            raise HTTPException(404)
+        require_service_role(db, user, row["service"], {"org_admin", "sre_engineer"})
+        db.execute("UPDATE keys SET revoked=true WHERE integration=%s AND NOT revoked", (integration_id,))
+        return {"integration": str(integration_id), "revoked": True}
+
+
 @app.get("/api/v1/services")
 def services(request: Request):
     with database() as db:
@@ -230,14 +627,7 @@ class RegisterService(BaseModel):
 def register_service(project_id: UUID, body: RegisterService, request: Request):
     user = actor(request)
     with database() as db:
-        proj = db.execute(
-            """SELECT p.org,p.id AS project FROM memberships m
-            JOIN projects p ON p.org=m.org
-            WHERE m.actor=%s AND p.id=%s""",
-            (user, project_id),
-        ).fetchone()
-        if not proj:
-            raise HTTPException(404)
+        proj = require_project_role(db, user, project_id, {"org_admin", "sre_engineer"})
         existing = db.execute(
             "SELECT id FROM services WHERE org=%s AND project=%s AND name=%s",
             (proj["org"], proj["project"], body.name),
@@ -265,7 +655,7 @@ def register_service(project_id: UUID, body: RegisterService, request: Request):
 def register_integration(service: UUID, request: Request):
     user = actor(request)
     with database() as db:
-        allowed = require_service(db, user, service)
+        allowed = require_service_role(db, user, service, {"org_admin", "sre_engineer"})
         integration_id = uuid4()
         environment_id = uuid4()
         raw_key = "sre_" + secrets.token_urlsafe(32)
@@ -300,14 +690,7 @@ class QuotaUpdate(BaseModel):
 def update_quota(project_id: UUID, body: QuotaUpdate, request: Request):
     user = actor(request)
     with database() as db:
-        proj = db.execute(
-            """SELECT p.org,p.id AS project FROM memberships m
-            JOIN projects p ON p.org=m.org
-            WHERE m.actor=%s AND p.id=%s""",
-            (user, project_id),
-        ).fetchone()
-        if not proj:
-            raise HTTPException(404)
+        proj = require_project_role(db, user, project_id, {"org_admin"})
         db.execute(
             """INSERT INTO telemetry_quotas(org,project,max_events_per_minute,max_queue_depth)
             VALUES (%s,%s,%s,%s)
@@ -743,6 +1126,92 @@ def list_metric_anomalies(
         return {"items": all_rows[:limit]}
 
 
+@app.get("/api/v1/services/{service}/forecasts")
+def list_service_forecasts(
+    service: UUID,
+    request: Request,
+    environment: UUID | None = None,
+    limit: int = Query(50, ge=1, le=100),
+):
+    user = actor(request)
+    with database() as db:
+        g = require_service(db, user, service)
+        scope(db, g)
+        filters = ["f.service=%s"]
+        args: list = [g["service"]]
+        if environment is not None:
+            filters.append("f.environment=%s")
+            args.append(environment)
+        items = db.execute(
+            """SELECT f.id, f.service::text AS service, f.environment::text AS environment,
+            f.model_version_id::text AS model_version_id, f.artifact_version,
+            f.last_input_bucket_ns::text AS last_input_bucket_ns,
+            f.target_bucket_ns::text AS target_bucket_ns,
+            f.issued_at, f.status,
+            f.forecast_latency_mean_ms, f.pi90_lower_ms, f.pi90_upper_ms,
+            f.forecast_request_count, f.actual_latency_mean_ms, f.actual_request_count,
+            f.observed_at, f.source_bucket_ns
+            FROM metric_forecasts f
+            WHERE """
+            + " AND ".join(filters)
+            + " ORDER BY f.target_bucket_ns DESC, f.id DESC LIMIT %s",
+            [*args, limit],
+        ).fetchall()
+
+        env_rows = (
+            [{"environment": str(environment)}]
+            if environment is not None
+            else db.execute(
+                "SELECT DISTINCT environment::text AS environment FROM metric_anomaly_scores WHERE service=%s AND environment IS NOT NULL ORDER BY environment",
+                (g["service"],),
+            ).fetchall()
+        )
+        readiness = []
+        bucket_ns = 2_000_000_000
+        for er in env_rows:
+            env_id = er["environment"]
+            recent = db.execute(
+                """SELECT event_ns FROM metric_anomaly_scores
+                WHERE service=%s AND environment=%s
+                ORDER BY event_ns DESC LIMIT 5""",
+                (g["service"], env_id),
+            ).fetchall()
+            if not recent:
+                readiness.append({
+                    "environment": env_id,
+                    "state": "no_data",
+                    "consecutive_buckets": 0,
+                    "required_buckets": 5,
+                    "last_bucket_ns": None,
+                    "message": "No complete 2s metric buckets recorded yet (warm-up requires 5 consecutive buckets).",
+                })
+                continue
+            consecutive = 1
+            for i in range(len(recent) - 1):
+                if int(recent[i]["event_ns"]) - int(recent[i + 1]["event_ns"]) == bucket_ns:
+                    consecutive += 1
+                else:
+                    break
+            if consecutive >= 5:
+                state = "ready"
+                msg = "Ready: 5/5 consecutive 2s buckets available."
+            elif len(recent) > consecutive:
+                state = "gap_detected"
+                msg = f"Missing data / gap detected: {consecutive}/5 consecutive 2s buckets since last gap."
+            else:
+                state = "warming_up"
+                msg = f"Warm-up: {consecutive}/5 consecutive 2s buckets collected."
+            readiness.append({
+                "environment": env_id,
+                "state": state,
+                "consecutive_buckets": consecutive,
+                "required_buckets": 5,
+                "last_bucket_ns": str(recent[0]["event_ns"]),
+                "message": msg,
+            })
+        return {"items": items, "readiness": readiness}
+
+
 def _find_incident(db, user: str, incident_id: UUID):
     granted = db.execute(grants, (user,)).fetchall()
     for g in granted:
@@ -828,8 +1297,244 @@ def generate_root_cause(incident_id: UUID, request: Request):
     user = actor(request)
     with database() as db:
         inc = _find_incident(db, user, incident_id)
+        require_service_role(db, user, inc["service"], {"org_admin", "sre_engineer", "developer"})
         hyps = rank_root_causes(db, inc)
         return {"incident_id": str(incident_id), "hypotheses": hyps}
+
+
+FEEDBACK_CATEGORIES = {
+    "true_positive",
+    "false_positive",
+    "known_recurring_issue",
+    "unknown",
+    "resolved",
+}
+
+
+def redact_export(obj):
+    """Apply existing sensitive key and value redaction rules recursively for exported telemetry."""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if SENSITIVE_KEY_RE.search(str(k)):
+                out[k] = "[redacted]"
+            else:
+                out[k] = redact_export(v)
+        return out
+    if isinstance(obj, list):
+        return [redact_export(x) for x in obj]
+    if isinstance(obj, str):
+        return SENSITIVE_VAL_RE.sub("[redacted]", obj)
+    return obj
+
+
+@app.get("/api/v1/incidents/{incident_id}/feedback")
+def list_incident_feedback(incident_id: UUID, request: Request):
+    user = actor(request)
+    with database() as db:
+        _find_incident(db, user, incident_id)
+        rows = db.execute(
+            """SELECT id::text AS id, incident_id::text AS incident_id, actor::text AS actor,
+            author_email, category, note, created_at
+            FROM incident_feedback WHERE incident_id=%s ORDER BY created_at ASC""",
+            (incident_id,),
+        ).fetchall()
+        return {"items": rows}
+
+
+class FeedbackCreate(BaseModel):
+    category: str
+    note: str = Field(default="", max_length=2000)
+
+
+@app.post("/api/v1/incidents/{incident_id}/feedback", status_code=201)
+def add_incident_feedback(incident_id: UUID, body: FeedbackCreate, request: Request):
+    if body.category not in FEEDBACK_CATEGORIES:
+        raise HTTPException(400, "Invalid feedback category.")
+    user = actor(request)
+    with database() as db:
+        inc = _find_incident(db, user, incident_id)
+        require_service_role(db, user, inc["service"], {"org_admin", "sre_engineer", "developer"})
+        acct = db.execute("SELECT email FROM accounts WHERE id=%s", (user,)).fetchone()
+        fb_id = uuid4()
+        row = db.execute(
+            """INSERT INTO incident_feedback(
+                id,org,project,service,incident_id,actor,author_email,category,note
+            ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            RETURNING id::text AS id, incident_id::text AS incident_id, actor::text AS actor,
+                      author_email, category, note, created_at""",
+            (
+                fb_id,
+                inc["org"],
+                inc["project"],
+                inc["service"],
+                incident_id,
+                user,
+                acct["email"] if acct else "",
+                body.category,
+                SENSITIVE_VAL_RE.sub("[redacted]", body.note.strip()),
+            ),
+        ).fetchone()
+        return row
+
+
+@app.get("/api/v1/incidents/{incident_id}/reports")
+def list_incident_reports(incident_id: UUID, request: Request):
+    user = actor(request)
+    with database() as db:
+        _find_incident(db, user, incident_id)
+        rows = db.execute(
+            """SELECT id::text AS id, incident_id::text AS incident_id, version,
+            created_by::text AS created_by, author_email, created_at
+            FROM incident_reports WHERE incident_id=%s ORDER BY version DESC""",
+            (incident_id,),
+        ).fetchall()
+        return {"items": rows}
+
+
+@app.post("/api/v1/incidents/{incident_id}/reports", status_code=201)
+def archive_incident_report(incident_id: UUID, request: Request):
+    user = actor(request)
+    with database() as db:
+        inc = _find_incident(db, user, incident_id)
+        require_service_role(db, user, inc["service"], {"org_admin", "sre_engineer", "developer"})
+        acct = db.execute("SELECT email FROM accounts WHERE id=%s", (user,)).fetchone()
+        author_email = acct["email"] if acct else ""
+
+        tl_data = build_timeline(db, inc)
+        tl = tl_data["timeline"]
+        metric_events = [e for e in tl if e["signal"] in ("metric_anomaly", "metric_interval")]
+        trigger_metric = next((e for e in tl if e["signal"] == "metric_anomaly"), None)
+        last_anom_idx = max((i for i, e in enumerate(metric_events) if e["signal"] == "metric_anomaly"), default=-1)
+        recovery_evidence = (
+            [e for e in metric_events[last_anom_idx + 1 :] if e["signal"] == "metric_interval"]
+            if last_anom_idx >= 0
+            else []
+        )
+
+        trigger_model = db.execute(
+            """SELECT m.model_version_id::text AS model_version_id, mv.model_name, mv.version,
+            m.anomaly_score, m.threshold, m.event_ns::text AS event_ns
+            FROM metric_anomaly_scores m
+            JOIN model_versions mv ON mv.id=m.model_version_id
+            WHERE m.service=%s AND m.environment=%s AND m.event_ns>=%s AND m.predicted_anomaly=true
+            ORDER BY m.event_ns ASC LIMIT 1""",
+            (inc["service"], inc["environment"], inc["first_seen_ns"]),
+        ).fetchone()
+
+        evidence_rows = db.execute(
+            """SELECT signal_type, source_event_id::text AS source_event_id,
+            event_ns::text AS event_ns, summary
+            FROM incident_evidence WHERE incident_id=%s ORDER BY event_ns ASC""",
+            (incident_id,),
+        ).fetchall()
+
+        hyps = db.execute(
+            """SELECT rank, hypothesis_key, title, confidence_score, supporting_evidence, uncertainties
+            FROM root_cause_hypotheses WHERE incident_id=%s ORDER BY rank ASC""",
+            (incident_id,),
+        ).fetchall()
+
+        feedback = db.execute(
+            """SELECT id::text AS id, actor::text AS actor, author_email, category, note, created_at
+            FROM incident_feedback WHERE incident_id=%s ORDER BY created_at ASC""",
+            (incident_id,),
+        ).fetchall()
+
+        snapshot = redact_export(
+            {
+                "incident": {
+                    "id": str(inc["id"]),
+                    "org": str(inc["org"]),
+                    "project": str(inc["project"]),
+                    "service": str(inc["service"]),
+                    "environment": str(inc["environment"]),
+                    "title": inc["title"],
+                    "severity": inc["severity"],
+                    "status": inc["status"],
+                    "shadow_mode": inc["shadow_mode"],
+                    "healthy_streak": inc["healthy_streak"],
+                    "first_seen_ns": str(inc["first_seen_ns"]),
+                    "last_seen_ns": str(inc["last_seen_ns"]),
+                    "resolved_ns": str(inc["resolved_ns"]) if inc["resolved_ns"] is not None else None,
+                },
+                "triggering_score": trigger_model or (trigger_metric["detail"] if trigger_metric else None),
+                "supporting_evidence_ids": evidence_rows,
+                "hypotheses": hyps,
+                "recovery_evidence": recovery_evidence,
+                "operator_feedback": feedback,
+                "timeline": tl,
+                "dependencies": tl_data["dependencies"],
+                "log_intelligence_status": tl_data["log_intelligence_status"],
+            }
+        )
+        ver_row = db.execute(
+            "SELECT COALESCE(MAX(version), 0) + 1 AS next_ver FROM incident_reports WHERE incident_id=%s",
+            (incident_id,),
+        ).fetchone()
+        rep_id = uuid4()
+        row = db.execute(
+            """INSERT INTO incident_reports(
+                id,org,project,service,incident_id,version,created_by,author_email,snapshot
+            ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)
+            RETURNING id::text AS id, incident_id::text AS incident_id, service::text AS service,
+                      version, created_by::text AS created_by, author_email, created_at, snapshot""",
+            (
+                rep_id,
+                inc["org"],
+                inc["project"],
+                inc["service"],
+                incident_id,
+                ver_row["next_ver"],
+                user,
+                author_email,
+                json.dumps(snapshot, default=str),
+            ),
+        ).fetchone()
+        return row
+
+
+def _find_report(db, user: str, report_id: UUID):
+    granted = db.execute(grants, (user,)).fetchall()
+    for g in granted:
+        scope(db, g)
+        row = db.execute(
+            """SELECT id::text AS id, incident_id::text AS incident_id, service::text AS service,
+            version, created_by::text AS created_by, author_email, created_at, snapshot
+            FROM incident_reports WHERE id=%s""",
+            (report_id,),
+        ).fetchone()
+        if row:
+            return row
+    raise HTTPException(404)
+
+
+@app.get("/api/v1/reports/{report_id}")
+def get_report(report_id: UUID, request: Request):
+    user = actor(request)
+    with database() as db:
+        return _find_report(db, user, report_id)
+
+
+@app.get("/api/v1/reports/{report_id}/download")
+def download_report(report_id: UUID, request: Request):
+    user = actor(request)
+    with database() as db:
+        rep = _find_report(db, user, report_id)
+    payload = {
+        "report_id": rep["id"],
+        "incident_id": rep["incident_id"],
+        "version": rep["version"],
+        "created_by": rep["created_by"],
+        "author_email": rep["author_email"],
+        "created_at": rep["created_at"].isoformat() if hasattr(rep["created_at"], "isoformat") else str(rep["created_at"]),
+        "snapshot": rep["snapshot"],
+    }
+    return Response(
+        content=json.dumps(payload, indent=2, default=str),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="incident-{rep["incident_id"]}-v{rep["version"]}.json"'},
+    )
 
 
 SENSITIVE_KEY_RE = re.compile(
@@ -896,9 +1601,12 @@ def enforce_quota(identity, count: int):
         return
     bucket = int(time.time() // 60)
     rkey = f"quota:{identity['project']}:{bucket}"
-    current = queue.incrby(rkey, count)
-    if current == count:
-        queue.expire(rkey, 120)
+    try:
+        current = queue.incrby(rkey, count)
+        if current == count:
+            queue.expire(rkey, 120)
+    except RedisError:
+        raise HTTPException(503, "Queue temporarily unavailable")
     if current > identity["max_events_per_minute"]:
         raise HTTPException(429)
 
@@ -907,14 +1615,17 @@ def enqueue_stream(stream: str, items: list, max_depth: int = 10000):
     if not items:
         return
     # Atomic admission prevents concurrent exporters from overshooting the queue bound.
-    accepted = queue.eval(
-        """if redis.call('XLEN',KEYS[1]) + #ARGV > tonumber(KEYS[2]) then return 0 end
-        for i,v in ipairs(ARGV) do redis.call('XADD',KEYS[1],'*','event',v) end return 1""",
-        2,
-        stream,
-        str(max_depth),
-        *[json.dumps(item) for item in items],
-    )
+    try:
+        accepted = queue.eval(
+            """if redis.call('XLEN',KEYS[1]) + #ARGV > tonumber(KEYS[2]) then return 0 end
+            for i,v in ipairs(ARGV) do redis.call('XADD',KEYS[1],'*','event',v) end return 1""",
+            2,
+            stream,
+            str(max_depth),
+            *[json.dumps(item) for item in items],
+        )
+    except RedisError:
+        raise HTTPException(503, "Queue temporarily unavailable")
     if not accepted:
         raise HTTPException(429)
 

@@ -5,6 +5,7 @@ import socket
 import time
 
 from psycopg import OperationalError
+from psycopg.errors import ForeignKeyViolation
 from redis.exceptions import RedisError, ResponseError
 from .log_intelligence import get_detector, score_log_shadow
 from .metric_intelligence import get_metric_bundle, score_metric_shadow
@@ -254,13 +255,16 @@ def run():
 def handle_entry(stream, entry, fields):
     try:
         consume(stream, entry, fields)
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, ForeignKeyViolation) as exc:
+        reason = "deleted integration or tenant" if isinstance(exc, ForeignKeyViolation) else "invalid envelope"
         with queue.pipeline() as pipe:
             pipe.xadd(
                 "checkout:quarantine",
-                {"stream": stream, "entry": entry, "reason": "invalid envelope"},
+                {"stream": stream, "entry": entry, "reason": reason},
             )
             pipe.xack(stream, GROUP, entry)
+            if stream != STREAM:
+                pipe.xdel(stream, entry)
             pipe.execute()
 
 

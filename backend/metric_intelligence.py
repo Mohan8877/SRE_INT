@@ -1,5 +1,6 @@
 """Shadow-mode Metric Intelligence scorer using the frozen Phase 4 Compact Isolation Forest."""
 
+from datetime import datetime, timezone
 import json
 import logging
 import pickle
@@ -7,12 +8,18 @@ from pathlib import Path
 from uuid import UUID
 
 import numpy as np
+import torch
+import torch.nn as nn
 
 from .incident_intelligence import rank_root_causes, update_shadow_incident
 from .shared import database, scope
 
 METRIC_MODEL_VERSION_ID = UUID("20000000-0000-4000-8000-000000000002")
+FORECAST_MODEL_VERSION_ID = UUID("20000000-0000-4000-8000-000000000003")
 BUNDLE_PATH = Path("/app/.local/metrics_phase4_v2/phase4_bundle.pkl")
+CKPT_PATH = Path("/app/.local/metrics_phase4_v2/gru_forecaster.pt")
+WINDOW_SIZE = 5
+BUCKET_NS = 2_000_000_000
 REQUIRED_METRICS = (
     "orders_requests_per_interval",
     "orders_latency_mean_ms",
@@ -20,11 +27,23 @@ REQUIRED_METRICS = (
 )
 
 _bundle = None
+_forecaster = None
 _load_attempted = False
 
 
+class GRUForecaster(nn.Module):
+    def __init__(self, n_features: int = 3, hidden: int = 32):
+        super().__init__()
+        self.gru = nn.GRU(n_features, hidden, batch_first=True)
+        self.head = nn.Linear(hidden, n_features)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        _, h = self.gru(x)
+        return self.head(h[-1])
+
+
 def get_metric_bundle():
-    global _bundle, _load_attempted
+    global _bundle, _forecaster, _load_attempted
     if _load_attempted:
         return _bundle
     _load_attempted = True
@@ -34,11 +53,145 @@ def get_metric_bundle():
             return None
         with BUNDLE_PATH.open("rb") as f:
             _bundle = pickle.load(f)
+        if CKPT_PATH.exists():
+            fc = GRUForecaster()
+            fc.load_state_dict(torch.load(CKPT_PATH, map_location="cpu", weights_only=True))
+            fc.eval()
+            _forecaster = fc
         logging.info("Loaded Phase 4 metric Isolation Forest (threshold=%s)", _bundle["th_iso"])
     except Exception as exc:
         logging.warning("Failed to load Phase 4 metric bundle: %s", exc)
         _bundle = None
+        _forecaster = None
     return _bundle
+
+
+def forecast_from_window(x_seq: np.ndarray, bundle: dict, forecaster: nn.Module) -> dict:
+    """Run frozen GRU + empirical 90% PI for latency_mean_ms and persistence for request_count."""
+    scaled = bundle["scaler"].transform(x_seq.astype(np.float32)).astype(np.float32)
+    with torch.no_grad():
+        pred_raw = bundle["scaler"].inverse_transform(
+            forecaster(torch.from_numpy(scaled).unsqueeze(0)).numpy()
+        )[0]
+    fc_lat = float(pred_raw[1])
+    return {
+        "forecast_latency_mean_ms": fc_lat,
+        "pi90_lower_ms": float(fc_lat + bundle["q05"][1]),
+        "pi90_upper_ms": float(fc_lat + bundle["q95"][1]),
+        "forecast_request_count": float(x_seq[-1][0]),
+    }
+
+
+def _update_live_forecast(db, event: dict, event_ns: int, req_val: float, mean_val: float, src_ids: dict, bundle: dict) -> None:
+    """Align pending forecast with newly observed target bucket and emit next-bucket forecast if 5 consecutive 2s buckets exist."""
+    db.execute(
+        """UPDATE metric_forecasts
+        SET status='observed',
+            actual_latency_mean_ms=%s,
+            actual_request_count=%s,
+            observed_at=now()
+        WHERE org=%s AND project=%s AND service=%s AND environment=%s
+          AND target_bucket_ns=%s AND status='pending'""",
+        (
+            mean_val,
+            req_val,
+            event["org"],
+            event["project"],
+            event["service"],
+            event["environment"],
+            event_ns,
+        ),
+    )
+
+    if _forecaster is None:
+        return
+    f_ver = db.execute(
+        "SELECT id, version FROM model_versions WHERE id=%s",
+        (FORECAST_MODEL_VERSION_ID,),
+    ).fetchone()
+    if not f_ver:
+        return
+
+    recent = db.execute(
+        """SELECT event_ns, request_count, latency_mean_ms, latency_p95_ms
+        FROM metric_anomaly_scores
+        WHERE org=%s AND project=%s AND service=%s AND environment=%s
+          AND model_version_id=%s AND event_ns <= %s
+        ORDER BY event_ns DESC LIMIT %s""",
+        (
+            event["org"],
+            event["project"],
+            event["service"],
+            event["environment"],
+            METRIC_MODEL_VERSION_ID,
+            event_ns,
+            WINDOW_SIZE,
+        ),
+    ).fetchall()
+    if len(recent) < WINDOW_SIZE:
+        return
+
+    buckets = list(reversed(recent))
+    if any(buckets[i + 1]["event_ns"] - buckets[i]["event_ns"] != BUCKET_NS for i in range(WINDOW_SIZE - 1)):
+        return
+
+    x_seq = np.array(
+        [[b["request_count"], b["latency_mean_ms"], b["latency_p95_ms"]] for b in buckets],
+        dtype=np.float32,
+    )
+    fc = forecast_from_window(x_seq, bundle, _forecaster)
+    target_ns = event_ns + BUCKET_NS
+
+    existing_target = db.execute(
+        """SELECT request_count, latency_mean_ms
+        FROM metric_anomaly_scores
+        WHERE org=%s AND project=%s AND service=%s AND environment=%s
+          AND model_version_id=%s AND event_ns=%s""",
+        (
+            event["org"],
+            event["project"],
+            event["service"],
+            event["environment"],
+            METRIC_MODEL_VERSION_ID,
+            target_ns,
+        ),
+    ).fetchone()
+
+    status = "observed" if existing_target else "pending"
+    actual_lat = float(existing_target["latency_mean_ms"]) if existing_target else None
+    actual_req = float(existing_target["request_count"]) if existing_target else None
+    obs_at = datetime.now(timezone.utc) if existing_target else None
+
+    db.execute(
+        """INSERT INTO metric_forecasts(
+            org,project,service,integration,environment,model_version_id,artifact_version,
+            last_input_bucket_ns,target_bucket_ns,status,
+            forecast_latency_mean_ms,pi90_lower_ms,pi90_upper_ms,forecast_request_count,
+            actual_latency_mean_ms,actual_request_count,observed_at,source_bucket_ns,source_metric_ids
+        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb)
+        ON CONFLICT (org,project,service,environment,model_version_id,target_bucket_ns) DO NOTHING""",
+        (
+            event["org"],
+            event["project"],
+            event["service"],
+            event["integration"],
+            event["environment"],
+            f_ver["id"],
+            f_ver["version"],
+            event_ns,
+            target_ns,
+            status,
+            fc["forecast_latency_mean_ms"],
+            fc["pi90_lower_ms"],
+            fc["pi90_upper_ms"],
+            fc["forecast_request_count"],
+            actual_lat,
+            actual_req,
+            obs_at,
+            json.dumps([int(b["event_ns"]) for b in buckets]),
+            json.dumps(src_ids),
+        ),
+    )
 
 
 def score_metric_shadow(event: dict) -> None:
@@ -131,3 +284,4 @@ def score_metric_shadow(event: dict) -> None:
                 inc = db.execute("SELECT * FROM incidents WHERE id=%s", (inc_id,)).fetchone()
                 if inc:
                     rank_root_causes(db, inc)
+        _update_live_forecast(db, event, event_ns, req_val, mean_val, src_ids, bundle)

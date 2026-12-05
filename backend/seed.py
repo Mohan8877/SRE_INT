@@ -31,7 +31,7 @@ with psycopg.connect(
         db.execute(
             "INSERT INTO organizations VALUES (%s,%s)", (org, f"Organization {tenant}")
         )
-        db.execute("INSERT INTO projects VALUES (%s,%s)", (org, project))
+        db.execute("INSERT INTO projects(org,id,name) VALUES (%s,%s,%s)", (org, project, f"Org {tenant} Primary"))
         db.execute(
             "INSERT INTO services VALUES (%s,%s,%s,'checkout')", (org, project, service)
         )
@@ -39,7 +39,7 @@ with psycopg.connect(
             "INSERT INTO accounts VALUES (%s,%s,%s)",
             (actor, email, PasswordHasher().hash(os.environ[tenant + "_PASSWORD"])),
         )
-        db.execute("INSERT INTO memberships VALUES (%s,%s)", (actor, org))
+        db.execute("INSERT INTO memberships(actor,org,role) VALUES (%s,%s,'org_admin')", (actor, org))
         db.execute(
             "INSERT INTO grants VALUES (%s,%s,%s,%s)", (actor, org, project, service)
         )
@@ -153,6 +153,58 @@ with psycopg.connect(
                     "features": ["request_count", "latency_mean_ms", "latency_p95_ms"],
                     "interval_seconds": 2,
                     "n_estimators": 200,
+                    "seed": 2026,
+                }
+            ),
+            "SHADOW_VERIFIED",
+        ),
+    )
+
+    # Seed Phase 4 GRU Forecaster model registry entry
+    f_reg_id = UUID("10000000-0000-4000-8000-000000000003")
+    f_ver_id = UUID("20000000-0000-4000-8000-000000000003")
+    db.execute(
+        """INSERT INTO model_registry(id,name,task,description)
+        VALUES (%s,%s,%s,%s) ON CONFLICT (name) DO NOTHING""",
+        (
+            f_reg_id,
+            "orders-api-metric-gru-forecaster",
+            "metric_forecasting",
+            "GRU next-interval latency_mean_ms forecaster with empirical 90% PI + persistence request_count for orders-api 2s buckets.",
+        ),
+    )
+    db.execute(
+        """INSERT INTO model_versions(
+            id,registry_id,model_name,version,artifact_uri,
+            artifact_sha256,bundle_sha256,report_sha256,
+            framework,scoring_method,threshold,comparison,metrics,provenance,status
+        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s)
+        ON CONFLICT (model_name,version) DO NOTHING""",
+        (
+            f_ver_id,
+            f_reg_id,
+            "orders-api-metric-gru-forecaster",
+            "1.0.0",
+            "local://.local/metrics_phase4_v2/gru_forecaster.pt",
+            "ef34a2908e39ac0df273ecdcae9f938d263c7a596e52c674474eaf5eba303aad",
+            "b53b15c11c071fc84b63c946c4da1a67deae558925b90b2f29a5aaa2bb719733",
+            "03b2241625369fa30749f1b171e998d73b789daa2b6afa41d029515051a6667b",
+            "pytorch+sklearn",
+            "gru_next_bucket_pi90_and_persistence",
+            0.0,
+            "none",
+            json.dumps(
+                {
+                    "test_latency_mean_ms": {"gru_mae": 18.817, "gru_rmse": 23.028, "pi90_coverage": 0.8906},
+                    "test_request_count": {"persistence_mae": 0.083, "persistence_rmse": 0.289},
+                }
+            ),
+            json.dumps(
+                {
+                    "dataset": "metrics_phase4_v2",
+                    "features": ["request_count", "latency_mean_ms", "latency_p95_ms"],
+                    "window_size": 5,
+                    "interval_seconds": 2,
                     "seed": 2026,
                 }
             ),

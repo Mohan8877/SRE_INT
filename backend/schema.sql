@@ -1,9 +1,11 @@
 CREATE TABLE IF NOT EXISTS organizations (id uuid PRIMARY KEY, name text NOT NULL);
-CREATE TABLE IF NOT EXISTS projects (org uuid REFERENCES organizations, id uuid NOT NULL, PRIMARY KEY(org,id));
+CREATE TABLE IF NOT EXISTS projects (org uuid REFERENCES organizations, id uuid NOT NULL, name text NOT NULL DEFAULT 'Default Project', PRIMARY KEY(org,id));
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS name text NOT NULL DEFAULT 'Default Project';
 CREATE TABLE IF NOT EXISTS services (org uuid, project uuid, id uuid UNIQUE NOT NULL, name text NOT NULL,
  PRIMARY KEY(org,project,id), FOREIGN KEY(org,project) REFERENCES projects);
 CREATE TABLE IF NOT EXISTS accounts (id uuid PRIMARY KEY, email text UNIQUE NOT NULL, password_hash text NOT NULL);
-CREATE TABLE IF NOT EXISTS memberships (actor uuid REFERENCES accounts, org uuid REFERENCES organizations, PRIMARY KEY(actor,org));
+CREATE TABLE IF NOT EXISTS memberships (actor uuid REFERENCES accounts, org uuid REFERENCES organizations, role text NOT NULL DEFAULT 'org_admin', PRIMARY KEY(actor,org));
+ALTER TABLE memberships ADD COLUMN IF NOT EXISTS role text NOT NULL DEFAULT 'org_admin';
 CREATE TABLE IF NOT EXISTS grants (actor uuid, org uuid, project uuid, service uuid,
  PRIMARY KEY(actor,org,project,service), FOREIGN KEY(actor,org) REFERENCES memberships,
  FOREIGN KEY(org,project,service) REFERENCES services);
@@ -11,7 +13,14 @@ CREATE TABLE IF NOT EXISTS integrations (id uuid UNIQUE NOT NULL, org uuid, proj
  PRIMARY KEY(org,project,service,id), FOREIGN KEY(org,project,service) REFERENCES services);
 CREATE TABLE IF NOT EXISTS keys (digest text PRIMARY KEY, integration uuid REFERENCES integrations(id), revoked boolean DEFAULT false,
  expires_at timestamptz NOT NULL DEFAULT now() + interval '30 days');
-CREATE TABLE IF NOT EXISTS sessions (digest text PRIMARY KEY, actor uuid REFERENCES accounts, expiry timestamptz NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (digest text PRIMARY KEY, actor uuid REFERENCES accounts, expiry timestamptz NOT NULL, id uuid NOT NULL DEFAULT gen_random_uuid());
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS id uuid NOT NULL DEFAULT gen_random_uuid();
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+ digest text PRIMARY KEY,
+ actor uuid NOT NULL REFERENCES accounts(id),
+ expires_at timestamptz NOT NULL,
+ used_at timestamptz
+);
 CREATE TABLE IF NOT EXISTS log_events (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, org uuid NOT NULL, project uuid NOT NULL,
  service uuid NOT NULL, integration uuid NOT NULL, source_event_id uuid NOT NULL, event_ns bigint NOT NULL,
  body text NOT NULL, severity text NOT NULL, trace_id text NOT NULL,
@@ -27,7 +36,9 @@ CREATE POLICY scoped_events ON log_events USING
  (org=nullif(current_setting('sre.org',true),'')::uuid AND project=nullif(current_setting('sre.project',true),'')::uuid
  AND service=nullif(current_setting('sre.service',true),'')::uuid);
 GRANT SELECT ON accounts,organizations,grants,services,integrations,keys,log_events TO sre_reader;
+GRANT SELECT,INSERT ON organizations TO sre_reader;
 GRANT SELECT,INSERT,DELETE ON sessions TO sre_reader;
+GRANT SELECT,INSERT,UPDATE ON password_reset_tokens TO sre_reader;
 GRANT SELECT,INSERT ON log_events TO sre_writer;
 GRANT INSERT ON conflicts TO sre_writer;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO sre_writer;
@@ -153,8 +164,12 @@ CREATE POLICY scoped_dependencies ON service_dependencies USING
  (org=nullif(current_setting('sre.org',true),'')::uuid AND project=nullif(current_setting('sre.project',true),'')::uuid);
 
 GRANT SELECT ON metric_samples,spans,deployment_events,service_dependencies,telemetry_quotas,integration_heartbeats,memberships,projects TO sre_reader;
-GRANT SELECT,INSERT ON services,grants,integrations,keys TO sre_reader;
-GRANT SELECT,INSERT,UPDATE ON telemetry_quotas TO sre_reader;
+GRANT SELECT,INSERT ON accounts,services,grants,integrations,keys TO sre_reader;
+GRANT SELECT,INSERT,DELETE ON accounts TO sre_reader;
+REVOKE UPDATE ON accounts FROM sre_reader;
+GRANT UPDATE (password_hash) ON accounts TO sre_reader;
+GRANT SELECT,INSERT,UPDATE,DELETE ON projects,keys,telemetry_quotas,services,integrations,memberships,grants,password_reset_tokens TO sre_reader;
+GRANT SELECT,INSERT,DELETE ON organizations TO sre_reader;
 GRANT SELECT,INSERT ON metric_samples,spans,deployment_events TO sre_writer;
 GRANT SELECT,INSERT,UPDATE ON service_dependencies,integration_heartbeats TO sre_writer;
 GRANT SELECT ON services,integrations,projects TO sre_writer;
@@ -345,3 +360,91 @@ GRANT SELECT,INSERT ON metric_anomaly_scores,incident_evidence TO sre_writer;
 GRANT SELECT,INSERT,UPDATE ON incidents,root_cause_hypotheses TO sre_writer;
 GRANT SELECT ON log_anomaly_scores,metric_samples,spans,deployment_events,service_dependencies TO sre_writer;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO sre_writer;
+
+-- Phase 6: Live metric forecasts (GRU latency_mean_ms + 90% PI + persistence request_count)
+
+CREATE TABLE IF NOT EXISTS metric_forecasts (
+ id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ org uuid NOT NULL,
+ project uuid NOT NULL,
+ service uuid NOT NULL,
+ integration uuid NOT NULL,
+ environment uuid NOT NULL,
+ model_version_id uuid NOT NULL REFERENCES model_versions(id),
+ artifact_version text NOT NULL,
+ last_input_bucket_ns bigint NOT NULL,
+ target_bucket_ns bigint NOT NULL,
+ issued_at timestamptz NOT NULL DEFAULT now(),
+ status text NOT NULL DEFAULT 'pending',
+ forecast_latency_mean_ms double precision NOT NULL,
+ pi90_lower_ms double precision NOT NULL,
+ pi90_upper_ms double precision NOT NULL,
+ forecast_request_count double precision NOT NULL,
+ actual_latency_mean_ms double precision,
+ actual_request_count double precision,
+ observed_at timestamptz,
+ source_bucket_ns jsonb NOT NULL DEFAULT '[]'::jsonb,
+ source_metric_ids jsonb NOT NULL DEFAULT '{}'::jsonb,
+ FOREIGN KEY(org,project,service,integration) REFERENCES integrations,
+ UNIQUE(org,project,service,environment,model_version_id,target_bucket_ns)
+);
+CREATE INDEX IF NOT EXISTS metric_forecasts_lookup ON metric_forecasts(org,project,service,environment,target_bucket_ns DESC,id DESC);
+
+ALTER TABLE metric_forecasts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE metric_forecasts FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS scoped_metric_forecasts ON metric_forecasts;
+CREATE POLICY scoped_metric_forecasts ON metric_forecasts USING
+ (org=nullif(current_setting('sre.org',true),'')::uuid AND project=nullif(current_setting('sre.project',true),'')::uuid
+ AND service=nullif(current_setting('sre.service',true),'')::uuid);
+
+GRANT SELECT ON metric_forecasts TO sre_reader;
+GRANT SELECT,INSERT,UPDATE ON metric_forecasts TO sre_writer;
+GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO sre_writer;
+
+-- Phase 6 Issue 6.2: Incident operator feedback and immutable archived reports
+
+CREATE TABLE IF NOT EXISTS incident_feedback (
+ id uuid PRIMARY KEY,
+ org uuid NOT NULL,
+ project uuid NOT NULL,
+ service uuid NOT NULL,
+ incident_id uuid NOT NULL REFERENCES incidents(id),
+ actor uuid NOT NULL REFERENCES accounts(id),
+ author_email text NOT NULL,
+ category text NOT NULL,
+ note text NOT NULL DEFAULT '',
+ created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS incident_feedback_lookup ON incident_feedback(incident_id,created_at ASC);
+
+ALTER TABLE incident_feedback ENABLE ROW LEVEL SECURITY;
+ALTER TABLE incident_feedback FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS scoped_incident_feedback ON incident_feedback;
+CREATE POLICY scoped_incident_feedback ON incident_feedback USING
+ (org=nullif(current_setting('sre.org',true),'')::uuid AND project=nullif(current_setting('sre.project',true),'')::uuid
+ AND service=nullif(current_setting('sre.service',true),'')::uuid);
+
+CREATE TABLE IF NOT EXISTS incident_reports (
+ id uuid PRIMARY KEY,
+ org uuid NOT NULL,
+ project uuid NOT NULL,
+ service uuid NOT NULL,
+ incident_id uuid NOT NULL REFERENCES incidents(id),
+ version integer NOT NULL,
+ created_by uuid NOT NULL REFERENCES accounts(id),
+ author_email text NOT NULL,
+ created_at timestamptz NOT NULL DEFAULT now(),
+ snapshot jsonb NOT NULL,
+ UNIQUE(incident_id,version)
+);
+CREATE INDEX IF NOT EXISTS incident_reports_lookup ON incident_reports(incident_id,version DESC);
+
+ALTER TABLE incident_reports ENABLE ROW LEVEL SECURITY;
+ALTER TABLE incident_reports FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS scoped_incident_reports ON incident_reports;
+CREATE POLICY scoped_incident_reports ON incident_reports USING
+ (org=nullif(current_setting('sre.org',true),'')::uuid AND project=nullif(current_setting('sre.project',true),'')::uuid
+ AND service=nullif(current_setting('sre.service',true),'')::uuid);
+
+GRANT SELECT,INSERT,DELETE ON incident_feedback,incident_reports TO sre_reader;
+GRANT DELETE ON log_events,metric_samples,spans,deployment_events,service_dependencies,integration_heartbeats,log_anomaly_scores,metric_anomaly_scores,metric_forecasts,incident_evidence,incidents,root_cause_hypotheses TO sre_reader;
