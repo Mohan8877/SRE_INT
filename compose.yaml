@@ -1,0 +1,102 @@
+name: sre-intelligence
+x-app: &app
+  image: sre-checkout-app:phase1
+  build: {context: ., dockerfile: backend/Dockerfile}
+services:
+  db:
+    image: postgres:16.8-alpine@sha256:3b057e1c2c6dfee60a30950096f3fab33be141dbb0fdd7af3d477083de94166c
+    environment: {POSTGRES_DB: sre, POSTGRES_PASSWORD: "${PG_ADMIN:?configure first}"}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U postgres -d sre"], interval: 2s, timeout: 2s, retries: 30}
+  redis:
+    image: redis:7.4.2-alpine@sha256:02419de7eddf55aa5bcf49efb74e88fa8d931b4d77c07eff8a6b2144472b6952
+    environment: {REDIS_PASS: "${REDIS_PASS}"}
+    command: ["sh", "-c", 'exec redis-server --appendonly yes --appendfsync always --requirepass "$$REDIS_PASS"']
+    volumes: [streamdata:/data]
+  seed:
+    <<: *app
+    command: [python, -m, backend.seed]
+    environment: {PG_ADMIN: "${PG_ADMIN}", PG_READER: "${PG_READER}", PG_WRITER: "${PG_WRITER}", A_PASSWORD: "${A_PASSWORD}", B_PASSWORD: "${B_PASSWORD}", A_KEY: "${A_KEY}", B_KEY: "${B_KEY}"}
+    depends_on: {db: {condition: service_healthy}}
+  api:
+    <<: *app
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    command: [uvicorn, backend.api:app, --host, 0.0.0.0, --port, "8443", --ssl-certfile, /cert.pem, --ssl-keyfile, /key.pem]
+    environment: {PG_READER: "${PG_READER}", REDIS_PASS: "${REDIS_PASS}", SIGNING_KEY: "${SIGNING_KEY}", UI_ORIGIN: "https://localhost:${UI_PORT:-18443}"}
+    ports: ["127.0.0.1:${UI_PORT:-18443}:8443"]
+    volumes: [./.local/cert.pem:/cert.pem:ro, ./.local/key.pem:/key.pem:ro]
+    depends_on: {seed: {condition: service_completed_successfully}, redis: {condition: service_started}}
+  worker:
+    <<: *app
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    command: [python, -m, backend.worker]
+    environment: {PG_WRITER: "${PG_WRITER}", REDIS_PASS: "${REDIS_PASS}"}
+    volumes:
+      - ./.local/hdfs:/app/.local/hdfs:ro
+      - ./.local/metrics_phase4_v2:/app/.local/metrics_phase4_v2:ro
+      - ./ml:/app/ml:ro
+    depends_on: {seed: {condition: service_completed_successfully}, redis: {condition: service_started}}
+  collector:
+    image: otel/opentelemetry-collector-contrib:0.123.0@sha256:e39311df1f3d941923c00da79ac7ba6269124a870ee87e3c3ad24d60f8aee4d2
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    command: [--config=/config.yaml]
+    environment: {A_KEY: "${A_KEY}"}
+    volumes: [./telemetry/collector.yaml:/config.yaml:ro, ./.local/cert.pem:/ca.pem:ro, "${COLLECTOR_STATE:-./.local/collector-live}:/state", checkoutlogs:/checkout:ro]
+    depends_on: [api]
+  checkout:
+    image: ghcr.io/open-telemetry/demo:2.0.2-checkout@sha256:5ab0d7b9003206a32c72ef48b42a535c3f70565251d7d832f86fe9f249f16635
+    entrypoint: [sh, -c, "exec ./checkout >>/checkout/checkout.log"]
+    ports: ["127.0.0.1:${CHECKOUT_HOST_PORT:-15050}:5050"]
+    volumes: [checkoutlogs:/checkout]
+    environment: {CHECKOUT_PORT: 5050, CART_ADDR: "cart:7070", CURRENCY_ADDR: "currency:7001", EMAIL_ADDR: "http://email:6060", PAYMENT_ADDR: "payment:50051", PRODUCT_CATALOG_ADDR: "product-catalog:3550", SHIPPING_ADDR: "shipping:50050", FLAGD_HOST: flagd, FLAGD_PORT: 8013, OTEL_SERVICE_NAME: checkout}
+    depends_on: [cart, currency, payment, product-catalog, shipping, email]
+  cart-store:
+    image: redis:7.4.2-alpine@sha256:02419de7eddf55aa5bcf49efb74e88fa8d931b4d77c07eff8a6b2144472b6952
+  cart:
+    image: ghcr.io/open-telemetry/demo:2.0.2-cart@sha256:2ec7601655cbe5d295d0e5bd85f5b8acaf3b0f2651f8ea33ba1150edbf6000bf
+    ports: ["127.0.0.1:${CART_HOST_PORT:-17070}:7070"]
+    environment: {ASPNETCORE_URLS: "http://*:7070", CART_PORT: 7070, VALKEY_ADDR: "cart-store:6379", FLAGD_HOST: flagd, FLAGD_PORT: 8013}
+    depends_on: [cart-store, flagd]
+  currency:
+    image: ghcr.io/open-telemetry/demo:2.0.2-currency@sha256:03fb9bf6d8072cacabdf018396f6d48082ad5f824443965573a064c7faecd944
+    environment: {CURRENCY_PORT: 7001, VERSION: 2.0.2, OTEL_RESOURCE_ATTRIBUTES: "service.name=currency", OTEL_EXPORTER_OTLP_ENDPOINT: "http://collector:4317"}
+  email:
+    image: ghcr.io/open-telemetry/demo:2.0.2-email@sha256:270c487983d8aaf111df31eb1075ddc366d9eafec1e4c937899d05be9a6dd4b3
+    environment: {EMAIL_PORT: 6060, APP_ENV: production}
+  payment:
+    image: ghcr.io/open-telemetry/demo:2.0.2-payment@sha256:33f327b357617379bfa3b292f430d1f06e66e2872494125a40bae14d8fe57d87
+    environment: {PAYMENT_PORT: 50051, FLAGD_HOST: flagd, FLAGD_PORT: 8013}
+    depends_on: [flagd]
+  product-catalog:
+    image: ghcr.io/open-telemetry/demo:2.0.2-product-catalog@sha256:050a0fc2026b75cc8716cbd5daf9c9e5fd552808a59928a6bfca18bfb8edd2d5
+    environment: {PRODUCT_CATALOG_PORT: 3550, PRODUCT_CATALOG_RELOAD_INTERVAL: 60, FLAGD_HOST: flagd, FLAGD_PORT: 8013}
+    volumes: [./telemetry/products.json:/usr/src/app/products/products.json:ro]
+  quote:
+    image: ghcr.io/open-telemetry/demo:2.0.2-quote@sha256:38f9d9abe0808c154011f3286754c848977bb9816923bdddd6dd39043c1e2139
+    environment: {QUOTE_PORT: 8090}
+  shipping:
+    image: ghcr.io/open-telemetry/demo:2.0.2-shipping@sha256:e29cb4277ebd2f0532eb43ae704038cbc47f220205fdb389ac8292a6356d1a0a
+    environment: {SHIPPING_PORT: 50050, QUOTE_ADDR: "http://quote:8090", OTEL_EXPORTER_OTLP_ENDPOINT: "http://collector:4317"}
+    depends_on: [quote]
+  flagd:
+    image: ghcr.io/open-feature/flagd:v0.12.1@sha256:9595dffe7a9e33d15f6200e1b1ec88b6f98dc697c9f64564a2a5e35ab5ec7943
+    command: [start, --uri, file:/etc/flags.json]
+    volumes: [./telemetry/flags.json:/etc/flags.json:ro]
+  owned-app:
+    <<: *app
+    profiles: ["phase2"]
+    command: [uvicorn, app:app, --app-dir, /owned, --host, 0.0.0.0, --port, "8095"]
+    environment:
+      SRE_API_URL: "https://api:8443"
+      SRE_API_KEY: "${OWNED_APP_KEY:-}"
+      SRE_CA_FILE: "/ca.pem"
+      SERVICE_NAME: "orders-api"
+    ports: ["127.0.0.1:${OWNED_APP_PORT:-18095}:8095"]
+    volumes:
+      - ./telemetry/demo-apps/owned-service:/owned:ro
+      - ./.local/cert.pem:/ca.pem:ro
+    depends_on: [api]
+volumes:
+  pgdata:
+  streamdata:
+  checkoutlogs:

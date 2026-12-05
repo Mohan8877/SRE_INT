@@ -1,0 +1,4 @@
+-r ../backend/requirements.in
+httpx==0.28.1
+grpcio-tools==1.73.1
+playwright==1.56.0

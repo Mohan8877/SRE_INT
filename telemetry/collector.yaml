@@ -1,0 +1,66 @@
+extensions:
+  file_storage:
+    directory: /state
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+  filelog:
+    include: [/checkout/checkout.log]
+    start_at: beginning
+    storage: file_storage
+    operators:
+      - type: filter
+        expr: 'body not contains "payment went through (transaction_id:"'
+      - type: json_parser
+        timestamp: {parse_from: attributes.timestamp, layout_type: gotime, layout: '2006-01-02T15:04:05.999999999Z07:00'}
+      - type: regex_parser
+        parse_from: attributes.message
+        regex: '^payment went through \(transaction_id: (?P<occurrence>[a-f0-9-]{36})\)$'
+      - type: move
+        from: attributes.occurrence
+        to: attributes["sre.event_id"]
+      - type: add
+        field: body
+        value: payment went through
+      - type: add
+        field: resource["service.name"]
+        value: checkout
+processors:
+  batch:
+    send_batch_size: 128
+    send_batch_max_size: 256
+    timeout: 2s
+  transform:
+    log_statements:
+      - context: log
+        statements:
+          - keep_keys(attributes, ["sre.event_id"])
+          - set(severity_text, "INFO")
+  filter/checkout:
+    error_mode: ignore
+    metrics:
+      metric:
+        - 'resource.attributes["service.name"] != "checkout"'
+    traces:
+      span:
+        - 'resource.attributes["service.name"] != "checkout"'
+exporters:
+  otlphttp:
+    logs_endpoint: https://api:8443/v1/logs
+    metrics_endpoint: https://api:8443/v1/metrics
+    traces_endpoint: https://api:8443/v1/traces
+    tls: {ca_file: /ca.pem}
+    headers: {Authorization: 'Bearer ${env:A_KEY}'}
+    compression: none
+    sending_queue: {enabled: true, storage: file_storage}
+    retry_on_failure: {enabled: true, initial_interval: 1s, max_interval: 5s, max_elapsed_time: 24h}
+service:
+  extensions: [file_storage]
+  pipelines:
+    logs: {receivers: [filelog], processors: [transform], exporters: [otlphttp]}
+    metrics: {receivers: [otlp], processors: [filter/checkout, batch], exporters: [otlphttp]}
+    traces: {receivers: [otlp], processors: [filter/checkout, batch], exporters: [otlphttp]}
