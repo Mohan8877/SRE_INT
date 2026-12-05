@@ -40,6 +40,11 @@ def get_reopen_gate_path(override: Path | None = None) -> Path:
     )
 
 
+def get_replica_dir() -> Path | None:
+    raw = os.getenv("ERASURE_REPLICA_DIR", "").strip()
+    return Path(raw) if raw else None
+
+
 def _canonical_digest(payload: dict) -> str:
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -156,6 +161,9 @@ def record_erasure(
             "updated_at": now_iso,
         }
         _write_json_atomic(ckpt_path, ckpt_data)
+        replica_dir = get_replica_dir()
+        if replica_dir is not None:
+            _write_json_atomic(replica_dir / "erasure_checkpoint.json", ckpt_data)
     finally:
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)

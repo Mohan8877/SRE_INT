@@ -22,20 +22,21 @@ services:
     <<: *app
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     command: [uvicorn, backend.api:app, --host, 0.0.0.0, --port, "8443", --ssl-certfile, /cert.pem, --ssl-keyfile, /key.pem]
-    environment: {PG_READER: "${PG_READER}", REDIS_PASS: "${REDIS_PASS}", SIGNING_KEY: "${SIGNING_KEY}", UI_ORIGIN: "https://localhost:${UI_PORT:-18443}", RESET_OUTBOX_ENABLED: "${RESET_OUTBOX_ENABLED:-0}"}
+    environment: {PG_READER: "${PG_READER}", REDIS_PASS: "${REDIS_PASS}", SIGNING_KEY: "${SIGNING_KEY}", UI_ORIGIN: "https://localhost:${UI_PORT:-18443}", RESET_OUTBOX_ENABLED: "${RESET_OUTBOX_ENABLED:-0}", ERASURE_REPLICA_DIR: "${ERASURE_REPLICA_DIR:-}", REQUIRE_RECONCILE_GATE: "${REQUIRE_RECONCILE_GATE:-0}"}
     ports: ["127.0.0.1:${UI_PORT:-18443}:8443"]
-    volumes: [./.local/cert.pem:/cert.pem:ro, ./.local/key.pem:/key.pem:ro, "${ERASURE_DIR:-./.local/erasures}:/app/.local/erasures"]
+    volumes: [./.local/cert.pem:/cert.pem:ro, ./.local/key.pem:/key.pem:ro, "${ERASURE_DIR:-./.local/erasures}:/app/.local/erasures", "${ERASURE_REPLICA_HOST_DIR:-./.local/erasure-replica}:/app/.local/erasure-replica"]
     depends_on: {seed: {condition: service_completed_successfully}, redis: {condition: service_started}}
   worker:
     <<: *app
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     command: [python, -m, backend.worker]
-    environment: {PG_WRITER: "${PG_WRITER}", REDIS_PASS: "${REDIS_PASS}"}
+    environment: {PG_WRITER: "${PG_WRITER}", REDIS_PASS: "${REDIS_PASS}", ERASURE_REPLICA_DIR: "${ERASURE_REPLICA_DIR:-}", REQUIRE_RECONCILE_GATE: "${REQUIRE_RECONCILE_GATE:-0}"}
     volumes:
       - ./.local/hdfs:/app/.local/hdfs:ro
       - ./.local/metrics_phase4_v2:/app/.local/metrics_phase4_v2:ro
       - ./ml:/app/ml:ro
       - "${ERASURE_DIR:-./.local/erasures}:/app/.local/erasures"
+      - "${ERASURE_REPLICA_HOST_DIR:-./.local/erasure-replica}:/app/.local/erasure-replica"
     depends_on: {seed: {condition: service_completed_successfully}, redis: {condition: service_started}}
   collector:
     image: otel/opentelemetry-collector-contrib:0.123.0@sha256:e39311df1f3d941923c00da79ac7ba6269124a870ee87e3c3ad24d60f8aee4d2
