@@ -163,6 +163,21 @@ def record_erasure(
         _write_json_atomic(ckpt_path, ckpt_data)
         replica_dir = get_replica_dir()
         if replica_dir is not None:
+            replica_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(replica_dir, 0o700)
+            except OSError:
+                pass
+            rep_ledger = replica_dir / "erasure_ledger.jsonl"
+            rep_tmp = rep_ledger.with_suffix(".jsonl.tmp")
+            rep_fd = os.open(rep_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                full_ledger = (existing_text.rstrip("\n") + "\n" if existing_text.strip() else "") + json.dumps(entry) + "\n"
+                os.write(rep_fd, full_ledger.encode("utf-8"))
+                os.fsync(rep_fd)
+            finally:
+                os.close(rep_fd)
+            os.replace(rep_tmp, rep_ledger)
             _write_json_atomic(replica_dir / "erasure_checkpoint.json", ckpt_data)
     finally:
         try:

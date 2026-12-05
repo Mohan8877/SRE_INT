@@ -91,6 +91,8 @@ def sha256_file(path: Path) -> str:
 def main():
     tag = uuid4().hex[:8]
     backup_key = f"SchedKey!{tag}"
+    signing_key = f"ManifestTrust!{tag}"
+    os.environ["BACKUP_SIGNING_KEY"] = signing_key
     erasure_src = Path(f".local/sb-src-erasures-{tag}").resolve()
     erasure_res = Path(f".local/sb-res-erasures-{tag}").resolve()
     replica_dir = Path(f".local/sb-offhost-replica-{tag}").resolve()
@@ -157,6 +159,7 @@ def main():
         # 2. Run scheduled encrypted backup into isolated staging destination
         sched_env = os.environ.copy()
         sched_env["BACKUP_KEY"] = backup_key
+        sched_env["BACKUP_SIGNING_KEY"] = signing_key
         subprocess.run(
             [
                 ".venv/bin/python", "-m", "backend.backup_scheduler",
@@ -174,6 +177,8 @@ def main():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         backup_run_dir = manifest_path.parent
         assert backup_key not in manifest_path.read_text(encoding="utf-8")
+        assert signing_key not in manifest_path.read_text(encoding="utf-8")
+        assert (backup_run_dir / "backup_manifest.sig").exists()
 
         # 3. Queue stale delivery, execute two accepted deletions, verify off-host checkpoint durability
         run_compose(env_src, "stop", "worker")
@@ -195,18 +200,51 @@ def main():
         assert del2.status_code == 200
         del2_json = del2.json()
 
-        # Verify off-host replica checkpoint is ALREADY durable when API returns 200
+        # Verify BOTH off-host replica ledger AND checkpoint are ALREADY durable when API returns 200
         offhost_ckpt_path = replica_dir / "erasure_checkpoint.json"
-        assert offhost_ckpt_path.exists(), "Off-host replica checkpoint missing after DELETE 200"
+        offhost_ledger_path = replica_dir / "erasure_ledger.jsonl"
+        assert offhost_ckpt_path.exists() and offhost_ledger_path.exists(), "Off-host replica missing after DELETE 200"
         offhost_ckpt = json.loads(offhost_ckpt_path.read_text(encoding="utf-8"))
         assert offhost_ckpt["max_seq"] == del2_json["erasure_seq"]
         assert offhost_ckpt["ledger_digest"] == del2_json["ledger_digest"]
+        offhost_entries = [json.loads(line) for line in offhost_ledger_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(offhost_entries) == del2_json["erasure_seq"]
+        assert offhost_entries[-1]["entry_digest"] == del2_json["ledger_digest"]
 
-        complete_ledger_bytes = (erasure_src / "erasure_ledger.jsonl").read_bytes()
-
-        # Destroy source host & original erasure mount (off-host replica_dir & backup_dest survive)
+        # Destroy source host & original erasure mount (ONLY off-host replica_dir & backup_dest survive)
         run_compose(env_src, "down", "--volumes")
         shutil.rmtree(erasure_src, ignore_errors=True)
+
+        # 3b. Negative authenticity checks BEFORE pg_restore, archive extraction, or model deserialization
+        tamper_dir = Path(f"/tmp/sb_tamper_{tag}")
+        shutil.copytree(backup_run_dir, tamper_dir)
+        # Tamper db.dump.enc
+        db_bytes = bytearray((tamper_dir / manifest["files"]["db"]).read_bytes())
+        db_bytes[0] ^= 0xFF
+        (tamper_dir / manifest["files"]["db"]).write_bytes(bytes(db_bytes))
+        mod_db_res = subprocess.run(
+            [".venv/bin/python", "-m", "backend.backup_scheduler", "--verify", str(tamper_dir)],
+            env=sched_env, capture_output=True, text=True, check=False,
+        )
+        assert mod_db_res.returncode != 0, "Modified db.dump.enc was not rejected"
+
+        # Substitute manifest (forged manifest with matching hash of tampered db, but invalid HMAC)
+        forged_manifest = json.loads((tamper_dir / "backup_manifest.json").read_text(encoding="utf-8"))
+        forged_manifest["artifact_hashes"]["db_dump_enc_sha256"] = sha256_file(tamper_dir / manifest["files"]["db"])
+        (tamper_dir / "backup_manifest.json").write_text(json.dumps(forged_manifest, indent=2) + "\n", encoding="utf-8")
+        sub_manifest_res = subprocess.run(
+            [".venv/bin/python", "-m", "backend.backup_scheduler", "--verify", str(tamper_dir)],
+            env=sched_env, capture_output=True, text=True, check=False,
+        )
+        assert sub_manifest_res.returncode != 0, "Substituted manifest was not rejected"
+        shutil.rmtree(tamper_dir, ignore_errors=True)
+
+        # Verify legitimate backup manifest HMAC + ciphertext hashes BEFORE decryption
+        verify_ok = subprocess.run(
+            [".venv/bin/python", "-m", "backend.backup_scheduler", "--verify", str(backup_run_dir)],
+            env=sched_env, capture_output=True, text=True, check=True,
+        )
+        assert json.loads(verify_ok.stdout)["verified"] is True
 
         # 4. Restore scheduler-produced backup into fresh storage
         t_restore0 = time.perf_counter()
@@ -250,8 +288,8 @@ def main():
         )
         assert blocked_worker.returncode != 0 and blocked_api.returncode != 0
 
-        # Case 2: Complete ledger + current independent off-host checkpoint
-        (erasure_res / "erasure_ledger.jsonl").write_bytes(complete_ledger_bytes)
+        # Case 2: Complete ledger + current independent checkpoint recovered from off-host replica_dir alone
+        shutil.copy2(offhost_ledger_path, erasure_res / "erasure_ledger.jsonl")
         os.chmod(erasure_res / "erasure_ledger.jsonl", 0o600)
         rec_ok = json.loads(
             run_compose(
@@ -313,6 +351,8 @@ def main():
             "latest_recoverable_erasure_point": offhost_ckpt,
             "fresh_no_gate_worker_exit": fresh_no_gate_worker.returncode,
             "fresh_no_gate_api_exit": fresh_no_gate_api.returncode,
+            "modified_archive_verify_exit": mod_db_res.returncode,
+            "substituted_manifest_verify_exit": sub_manifest_res.returncode,
             "older_ledger_pair_gate_exit": older_res.returncode,
             "blocked_worker_exit": blocked_worker.returncode,
             "blocked_api_exit": blocked_api.returncode,
