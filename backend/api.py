@@ -33,6 +33,7 @@ from psycopg import OperationalError
 from pydantic import BaseModel, Field
 from redis.exceptions import RedisError
 
+from .email_delivery import build_reset_url, send_password_reset_email, smtp_configured
 from .erasure import purge_org_db, record_erasure, verify_reopen_gate
 from .shared import STREAM, database, queue, scope
 from .incident_intelligence import build_timeline, rank_root_causes
@@ -202,12 +203,14 @@ def request_password_reset(body: PasswordResetRequest):
                 VALUES (%s,%s,now()+interval '15 minutes')""",
                 (digest(raw_token), acct["id"]),
             )
+            reset_url = build_reset_url(raw_token)
             if os.getenv("RESET_OUTBOX_ENABLED", "0") == "1":
-                reset_url = f"{os.environ['UI_ORIGIN']}/?reset_token={raw_token}"
                 queue.rpush(
                     "sre:test:reset_outbox",
                     json.dumps({"email": email, "token": raw_token, "url": reset_url}),
                 )
+            elif smtp_configured():
+                send_password_reset_email(email, reset_url)
     return {"ok": True, "message": "If an account exists, a reset link has been delivered."}
 
 

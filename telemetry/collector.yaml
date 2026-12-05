@@ -56,7 +56,7 @@ exporters:
     tls: {ca_file: /ca.pem}
     headers: {Authorization: 'Bearer ${env:A_KEY}'}
     compression: none
-    sending_queue: {enabled: true, storage: file_storage}
+    sending_queue: {enabled: true, storage: file_storage, queue_size: 1000}
     retry_on_failure: {enabled: true, initial_interval: 1s, max_interval: 5s, max_elapsed_time: 24h}
 service:
   extensions: [file_storage]

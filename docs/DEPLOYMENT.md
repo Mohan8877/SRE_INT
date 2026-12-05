@@ -62,8 +62,22 @@ GitHub Actions should check locked builds, lint/type checks, migrations, unit/in
 - **Local-ledger rehearsal (`tests/test_phase8_rehearsal.py`)**: Two-tenant (`EraseTenant` + `KeepTenant`) backup, post-backup deletion + stale queued delivery, fresh-volume restore, pre-reopen reconciliation (`14` DB rows deleted, `1` stale stream entry scrubbed), idempotent second pass (`0`/`0`), and post-reopen verification (`EraseTenant` login `401`, report `404`, `KeepTenant` logs intact, restored model forecast `38.93029022216797 ms` verified). **Total restore-to-safe-reopen time**: `27.47 s`.
 - **Host-loss rehearsal (`tests/test_phase8_host_loss.py`)**: Encrypted DB + model backups and independently recovered ledger on fresh storage without the original ledger mount, including an interrupted `"pending"` deletion (`CrashTenant`). Missing-ledger and stale-ledger gates both exited `2` (`api`/`worker` kept offline). Reconciliation removed `14` rows (`EraseTenant`, `completed`) and `12` rows (`CrashTenant`, `pending`) plus `1` stale stream entry; `KeepTenant` and restored GRU forecast (`38.93029022216797 ms`) verified. **Backup time**: `2026-12-05T17:24:10.618249+00:00`; **Ledger recovery point**: `2026-12-05T17:24:23.622933+00:00`; **Total restore-to-safe-reopen time**: `30.11 s`.
 
+### Telemetry retention automation (`backend/retention_cleanup.py`)
+- Run `python -m backend.retention_cleanup --interval-seconds 3600 --max-runs 0` (bounded per run via `--batch-size` and `--max-deletes`).
+- **Cutoff timestamps & scope**:
+  - **PostgreSQL stored logs (`log_events`)**: `7` days, defined by `event_ns <= (now - 7 days)` in nanoseconds.
+  - **Acknowledged Redis stream entries (`checkout:logs:v1` and residual entries on other telemetry streams)**: `24` hours, defined by Redis stream entry ID millisecond timestamp `ms <= (now - 24 hours)`, restricted to entries `<= last-delivered-id` that are **not** in `XPENDING`. `METRICS_STREAM`, `TRACES_STREAM`, and `DEPLOYMENTS_STREAM` already `XACK`+`XDEL` on commit/quarantine in `worker.py`. Unread and pending stream entries are always preserved.
+  - **Quarantine entries (`checkout:quarantine`)**: `7` days, defined by Redis stream entry ID millisecond timestamp `ms <= (now - 7 days)`.
+  - **Excluded from telemetry cleanup**: `erasure_ledger.jsonl`, `erasure_checkpoint.json`, `ERASURE_REPLICA_DIR`, and `.reopen_gate.json` are never touched by retention cleanup.
+
+### Backup expiration policy (separate from telemetry retention)
+- **Undecided**: No fixed backup expiration/retention period (days/count) is defined yet (`docs/DATABASE_DESIGN.md` and `docs/DEPLOYMENT.md` leave final hosted retention/RPO/budget decisions open before external traffic). Automated telemetry retention (`backend/retention_cleanup.py`) does **not** expire or delete encrypted backups.
+
+### Authenticated SMTP password-reset delivery (`backend/email_delivery.py`)
+- Set `RESET_OUTBOX_ENABLED=0`, `PUBLIC_APP_URL=https://<public-host>`, `SMTP_HOST`, `SMTP_PORT` (`587` for `starttls` or `465` for `ssl`), `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, and `SMTP_TLS` via runtime secrets/environment (never in Git).
+- **SMTP outage handling**: `POST /api/v1/auth/password-reset/request` returns the same `200` generic message for known, unknown, and SMTP-outage cases (preventing account enumeration). Operators see a sanitized warning (`Password reset email delivery failed: <ExceptionType>`) in `api` logs with zero tokens, URLs, recipients, or credentials logged. Once SMTP recovers, the user retries `POST /api/v1/auth/password-reset/request` to receive a fresh 15-minute single-use link.
+
 ### Outstanding deployment decisions
-- **Automated retention jobs**: Implement scheduled TTL purges (7-day PostgreSQL logs, 24h acknowledged Redis entries, 7-day quarantine trim).
-- **Encrypted backup scheduling**: Configure automated encrypted `pg_dump`/WAL archiving and off-host model artifact replication.
-- **Reset-email delivery**: Replace the local `RESET_OUTBOX_ENABLED` Redis outbox with an authenticated SMTP/email provider (keeping `RESET_OUTBOX_ENABLED=0` in production).
+- **Backup expiration period**: Decide and implement off-host encrypted backup/WAL retention & expiration separately from telemetry TTLs.
+- **External email delivery**: Pending sender domain verification and real SMTP provider credentials (`SMTP_HOST`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, `PUBLIC_APP_URL`, `RESET_OUTBOX_ENABLED=0`).
 - **Collector disk-spool recovery**: Benchmark and document Collector persistent queue drain during prolonged `api` downtime on target hosting.
