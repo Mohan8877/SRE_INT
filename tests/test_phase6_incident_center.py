@@ -22,6 +22,7 @@ def main():
         )
         page = browser.new_page(ignore_https_errors=True)
         page.goto(base)
+        page.get_by_role("button", name="Sign in").first.click()
 
         def signin(letter: str):
             page.get_by_label("Email").fill(f"operator-{letter.lower()}@sre.local")
@@ -29,7 +30,7 @@ def main():
             page.get_by_role("button", name="Sign in").click()
 
         signin("A")
-        expect(page.get_by_role("heading", name="Service logs")).to_be_visible()
+        expect(page.get_by_role("heading", name="Service overview")).to_be_visible()
 
         # Navigate to Incident Center and filter by service/environment/status
         page.get_by_role("tab", name="Incidents").click()
@@ -77,7 +78,7 @@ def main():
         # 4. Sign out clears previous incident; Org B cannot open Org A incident by direct URL
         page.get_by_role("button", name="Sign out").click()
         signin("B")
-        expect(page.get_by_role("heading", name="Service logs")).to_be_visible()
+        expect(page.get_by_role("heading", name="Service overview")).to_be_visible()
         expect(page.get_by_label("Incident detail")).to_have_count(0)
 
         page.goto(f"{base}/?incident={DOWNSTREAM_ID}")

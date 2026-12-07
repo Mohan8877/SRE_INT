@@ -61,8 +61,8 @@ def main():
         page = browser.new_page(ignore_https_errors=True)
         page.goto(API_BASE)
 
-        # 1. Self-serve organization creation in UI
-        page.get_by_role("button", name="Create organization").click()
+        # 1. Self-serve organization creation via landing -> /signup
+        page.get_by_role("button", name="Create workspace").first.click()
         page.get_by_label("Organization name").fill(org_name)
         page.get_by_label("Admin email").fill(admin_email)
         page.get_by_label("Password").fill(old_pw)

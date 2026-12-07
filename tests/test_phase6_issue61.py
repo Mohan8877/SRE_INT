@@ -41,6 +41,7 @@ def main():
         )
         page = browser.new_page(ignore_https_errors=True)
         page.goto(API_BASE)
+        page.get_by_role("button", name="Sign in").first.click()
 
         def ui_signin(email: str, password: str):
             page.get_by_label("Email").fill(email)

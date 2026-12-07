@@ -134,6 +134,7 @@ def main():
         )
         page = browser.new_page(ignore_https_errors=True)
         page.goto(API_BASE)
+        page.get_by_role("button", name="Sign in").first.click()
 
         def signin(letter: str):
             page.get_by_label("Email").fill(f"operator-{letter.lower()}@sre.local")

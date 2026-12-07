@@ -2110,6 +2110,9 @@ async def no_cache(request, call_next):
 
 
 @app.get("/")
+@app.get("/login")
+@app.get("/signup")
+@app.get("/home")
 def home():
     return FileResponse("frontend/dist/index.html")
 
