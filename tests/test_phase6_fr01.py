@@ -62,7 +62,7 @@ def main():
         page.goto(API_BASE)
 
         # 1. Self-serve organization creation via landing -> /signup
-        page.get_by_role("button", name="Create workspace").first.click()
+        page.get_by_role("button", name="Create account").first.click()
         page.get_by_label("Organization name").fill(org_name)
         page.get_by_label("Admin email").fill(admin_email)
         page.get_by_label("Password").fill(old_pw)

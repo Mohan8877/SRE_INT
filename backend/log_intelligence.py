@@ -68,7 +68,17 @@ def score_log_shadow(event: dict) -> None:
         masked = [mask_message(m) for m in raw_msgs]
         event_count = len(masked)
 
-        if detector is None:
+        raw_body = str(event.get("body") or "")
+        is_external = raw_body.startswith('{"source":"github_status')
+
+        if is_external:
+            status = "unscored_unsupported"
+            unknown_count = event_count
+            coverage = 0.0
+            score = None
+            pred = False
+            reason = "unsupported_external_telemetry"
+        elif detector is None:
             status = "unscored_no_model"
             unknown_count = event_count
             coverage = 0.0

@@ -142,6 +142,10 @@ def main():
             page.get_by_role("button", name="Sign in").click()
 
         signin("A")
+        proj_sel = page.get_by_label("Project")
+        expect(proj_sel).to_be_visible()
+        if proj_sel.locator("option", has_text="Default Project").count() > 0:
+            proj_sel.select_option(label="Default Project")
         page.get_by_label("Service").select_option(label="orders-api")
         page.get_by_role("tab", name="Forecasts").click()
         expect(page.get_by_role("heading", name="Live forecasts")).to_be_visible()

@@ -1,14 +1,17 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AmbientBackdrop } from "../components/AmbientBackdrop";
 import { ForecastCharts } from "../components/ForecastCharts";
 import { PageTransition } from "../components/PageTransition";
 import { Sidebar } from "../components/Sidebar";
 import { Button, IncidentRow, ScopeSelector, StatusBadge } from "../components/ui";
+import { AboutPage } from "./AboutPage";
+import { ExternalPage } from "./ExternalPage";
 import { HomePage } from "./HomePage";
+import { OnboardingSettingsPage } from "./OnboardingSettingsPage";
 import {
   ArchivedReport,
   ArchivedReportSummary,
   Deployment,
+  ExternalData,
   fmtNs,
   Forecast,
   ForecastReadiness,
@@ -48,6 +51,7 @@ export function Dashboard({ token, logout }: { token: string; logout: () => void
   const [spans, setSpans] = useState<Span[]>([]);
   const [deployments, setDeployments] = useState<Deployment[]>([]);
   const [health, setHealth] = useState<Health | null>(null);
+  const [externalData, setExternalData] = useState<ExternalData | null>(null);
   const [incidents, setIncidents] = useState<IncidentSummary[]>([]);
   const [incServiceFilter, setIncServiceFilter] = useState("");
   const [incEnvFilter, setIncEnvFilter] = useState("");
@@ -59,9 +63,11 @@ export function Dashboard({ token, logout }: { token: string; logout: () => void
   const [incidentReports, setIncidentReports] = useState<ArchivedReportSummary[]>([]);
   const [selectedReportId, setSelectedReportId] = useState(initialReport);
   const [openedReport, setOpenedReport] = useState<ArchivedReport | null>(null);
+  const [downloadingPdfId, setDownloadingPdfId] = useState("");
   const [reportError, setReportError] = useState("");
   const [incidentError, setIncidentError] = useState("");
   const [settingsData, setSettingsData] = useState<ProjectSettings | null>(null);
+  const [settingsView, setSettingsView] = useState<"connect" | "manage">("connect");
   const [members, setMembers] = useState<OrgMember[]>([]);
   const [settingsMsg, setSettingsMsg] = useState("");
   const [settingsErr, setSettingsErr] = useState("");
@@ -70,7 +76,26 @@ export function Dashboard({ token, logout }: { token: string; logout: () => void
   const [loading, setLoading] = useState(true);
   const [revision, refresh] = useState(0);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    try {
+      return window.localStorage.getItem("sre_sidebar_collapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
   const menuBtnRef = useRef<HTMLButtonElement>(null);
+
+  function toggleSidebarCollapse() {
+    setSidebarCollapsed(prev => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("sre_sidebar_collapsed", next ? "1" : "0");
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }
 
   function selectReport(id: string) {
     setSelectedReportId(id);
@@ -89,6 +114,7 @@ export function Dashboard({ token, logout }: { token: string; logout: () => void
     setSpans([]);
     setDeployments([]);
     setHealth(null);
+    setExternalData(null);
     setIncidents([]);
     setIncidentDetail(null);
     setIncidentTimeline(null);
@@ -100,6 +126,7 @@ export function Dashboard({ token, logout }: { token: string; logout: () => void
     setSettingsData(null);
     setSettingsMsg("");
     setSettingsErr("");
+    setIssuedKey(null);
   }
 
   function switchProject(nextProjectId: string) {
@@ -119,10 +146,16 @@ export function Dashboard({ token, logout }: { token: string; logout: () => void
     forecastReqSeq.current += 1;
     setTraceFilter("");
     setForecastEnvFilter("");
+    setLogs([]);
+    setMetrics([]);
     setForecasts([]);
     setForecastReadiness([]);
     setHoveredForecast(null);
+    setSpans([]);
+    setDeployments([]);
     setHealth(null);
+    setExternalData(null);
+    setIssuedKey(null);
     setServiceId(nextServiceId);
   }
 
@@ -224,6 +257,9 @@ export function Dashboard({ token, logout }: { token: string; logout: () => void
         } else if (tab === "health") {
           const r = await json(`/api/v1/services/${activeId}/health`, options);
           if (!control.signal.aborted && reqSeq === scopeReqSeq.current) setHealth(r);
+        } else if (tab === "external") {
+          const r = (await json(`/api/v1/services/${activeId}/external`, options)) as ExternalData;
+          if (!control.signal.aborted && reqSeq === scopeReqSeq.current) setExternalData(r);
         }
       } catch (e) {
         if (!control.signal.aborted && reqSeq === scopeReqSeq.current) setError((e as Error).message);
@@ -265,6 +301,29 @@ export function Dashboard({ token, logout }: { token: string; logout: () => void
       window.clearInterval(timer);
     };
   }, [token, serviceId, forecastEnvFilter, tab]);
+
+  useEffect(() => {
+    if (tab !== "external" || !serviceId) return;
+    const control = new AbortController();
+    const timer = window.setInterval(async () => {
+      const seq = scopeReqSeq.current;
+      try {
+        const res = (await json(`/api/v1/services/${serviceId}/external`, {
+          headers: { Authorization: "Bearer " + token },
+          signal: control.signal,
+        })) as ExternalData;
+        if (!control.signal.aborted && seq === scopeReqSeq.current) {
+          setExternalData(res);
+        }
+      } catch {
+        // Ignore transient background poll errors
+      }
+    }, 5000);
+    return () => {
+      control.abort();
+      window.clearInterval(timer);
+    };
+  }, [token, serviceId, tab]);
 
   useEffect(() => {
     if (tab !== "incidents" || !selectedIncidentId) {
@@ -363,9 +422,13 @@ export function Dashboard({ token, logout }: { token: string; logout: () => void
                 ? "Deployments"
                 : tab === "health"
                   ? "Health & backlog"
-                  : tab === "incidents"
+                  : tab === "external"
+                    ? "External feeds"
+                    : tab === "incidents"
                     ? "Incident Center"
-                    : "Onboarding & Settings";
+                    : tab === "about"
+                      ? "About & How to use"
+                      : "Onboarding & Settings";
 
   const homeEnvs = Array.from(
     new Set([
@@ -376,7 +439,7 @@ export function Dashboard({ token, logout }: { token: string; logout: () => void
   );
 
   return (
-    <div className="console-layout">
+    <div className={`console-layout${sidebarCollapsed ? " console-layout--collapsed" : ""}`}>
       <Sidebar
         tab={tab}
         onSelect={setTab}
@@ -392,12 +455,13 @@ export function Dashboard({ token, logout }: { token: string; logout: () => void
         drawerOpen={drawerOpen}
         onCloseDrawer={() => setDrawerOpen(false)}
         returnFocusRef={menuBtnRef}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={toggleSidebarCollapse}
       />
 
       <div className="console-main-wrap">
-        <header className="console-topbar">
-          <AmbientBackdrop variant="header" local />
-          <div className="page-layer" style={{ display: "flex", alignItems: "center", gap: "0.75rem", width: "100%", flexWrap: "wrap" }}>
+        <main className="console-content">
+          <div className="scope-row">
             <Button
               ref={menuBtnRef}
               type="button"
@@ -420,17 +484,26 @@ export function Dashboard({ token, logout }: { token: string; logout: () => void
               onSwitchProject={switchProject}
               onSwitchService={switchService}
               onSwitchEnvironment={env => {
+                forecastReqSeq.current += 1;
+                setForecasts([]);
+                setForecastReadiness([]);
+                setHoveredForecast(null);
                 setForecastEnvFilter(env);
                 setIncEnvFilter(env);
               }}
             />
           </div>
-        </header>
 
-        <main className="console-content">
           <PageTransition routeKey={tab}>
             <div className="hyp-head" style={{ marginBottom: "1rem" }}>
-              <h1 tabIndex={-1}>{heading}</h1>
+              <div>
+                <h1 tabIndex={-1} style={{ marginBottom: "0.2rem" }}>{heading}</h1>
+                {active && (
+                  <p className="muted" style={{ margin: 0, fontSize: "0.84rem" }}>
+                    {active.organization} · {activeProject?.name || active.project_name || active.project} · {active.name}
+                  </p>
+                )}
+              </div>
               <Button type="button" variant="secondary" disabled={loading} onClick={() => refresh(x => x + 1)}>
                 Refresh
               </Button>
@@ -467,7 +540,7 @@ export function Dashboard({ token, logout }: { token: string; logout: () => void
 
         {!loading && !error && tab === "logs" && (
           !logs.length ? (
-            <p>No checkout logs received.</p>
+            <p>No logs received for this service.</p>
           ) : (
             <div className="scroll">
               <table>
@@ -1174,6 +1247,7 @@ export function Dashboard({ token, logout }: { token: string; logout: () => void
                                       type="button"
                                       className="link"
                                       onClick={async () => {
+                                        setReportError("");
                                         const r = await fetch(`/api/v1/reports/${rep.id}/download`, {
                                           headers: { Authorization: "Bearer " + token },
                                         });
@@ -1189,6 +1263,41 @@ export function Dashboard({ token, logout }: { token: string; logout: () => void
                                       }}
                                     >
                                       Download JSON
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="link"
+                                      disabled={downloadingPdfId === rep.id}
+                                      onClick={async () => {
+                                        setReportError("");
+                                        setDownloadingPdfId(rep.id);
+                                        try {
+                                          const r = await fetch(`/api/v1/reports/${rep.id}/download/pdf`, {
+                                            headers: { Authorization: "Bearer " + token },
+                                          });
+                                          if (!r.ok) {
+                                            setReportError(
+                                              r.status === 404 || r.status === 403 || r.status === 401
+                                                ? "PDF download unavailable: your access or grant may have changed."
+                                                : `PDF download failed (HTTP ${r.status}).`
+                                            );
+                                            return;
+                                          }
+                                          const blob = await r.blob();
+                                          const url = URL.createObjectURL(blob);
+                                          const a = document.createElement("a");
+                                          a.href = url;
+                                          a.download = `incident-${rep.incident_id}-v${rep.version}.pdf`;
+                                          a.click();
+                                          URL.revokeObjectURL(url);
+                                        } catch {
+                                          setReportError("PDF download failed due to a network error.");
+                                        } finally {
+                                          setDownloadingPdfId("");
+                                        }
+                                      }}
+                                    >
+                                      {downloadingPdfId === rep.id ? "Preparing PDF…" : "Download PDF"}
                                     </button>
                                   </div>
                                 </td>
@@ -1246,366 +1355,40 @@ export function Dashboard({ token, logout }: { token: string; logout: () => void
           );
         })()}
 
+        {!loading && !error && tab === "external" && externalData && (
+          <ExternalPage data={externalData} onNavigateTab={setTab} />
+        )}
+
+        {!loading && !error && tab === "about" && (
+          <AboutPage role={activeRole} onNavigateTab={setTab} />
+        )}
+
         {!loading && !error && tab === "settings" && settingsData && (
-          <div className="panel" aria-label="Onboarding and settings">
-            <h2>Project Onboarding &amp; Configuration</h2>
-            <p className="muted">
-              Organization: <strong>{settingsData.organization}</strong> | Project: <strong>{settingsData.name}</strong> (
-              <code>{settingsData.project}</code>) | Your role: <span className="badge">{settingsData.role}</span>
-            </p>
-            {settingsMsg && <p role="status">{settingsMsg}</p>}
-            {settingsErr && <p role="alert">{settingsErr}</p>}
-
-            <h3>1. Project Settings &amp; Quotas</h3>
-            {settingsData.role !== "org_admin" && (
-              <p className="muted">Read-only: Organization Admin role required to modify project settings.</p>
-            )}
-            <form
-              className="filters"
-              onSubmit={async e => {
-                e.preventDefault();
-                const fd = new FormData(e.currentTarget);
-                try {
-                  await apiMutate(`/api/v1/projects/${settingsData.project}/settings`, "PUT", {
-                    name: String(fd.get("name") || ""),
-                    max_events_per_minute: Number(fd.get("max_events_per_minute")),
-                    max_queue_depth: Number(fd.get("max_queue_depth")),
-                  });
-                  setSettingsMsg("Project settings saved.");
-                  refresh(x => x + 1);
-                } catch (err) {
-                  setSettingsErr((err as Error).message);
-                }
-              }}
-            >
-              <label>
-                Project name
-                <input name="name" defaultValue={settingsData.name} disabled={settingsData.role !== "org_admin"} required />
-              </label>
-              <label>
-                Max events / minute
-                <input
-                  name="max_events_per_minute"
-                  type="number"
-                  defaultValue={settingsData.max_events_per_minute}
-                  disabled={settingsData.role !== "org_admin"}
-                  required
-                />
-              </label>
-              <label>
-                Max queue depth
-                <input
-                  name="max_queue_depth"
-                  type="number"
-                  defaultValue={settingsData.max_queue_depth}
-                  disabled={settingsData.role !== "org_admin"}
-                  required
-                />
-              </label>
-              {settingsData.role === "org_admin" && <Button type="submit">Save settings</Button>}
-            </form>
-
-            {settingsData.role === "org_admin" && (
-              <>
-                <h3>2. Create New Project</h3>
-                <form
-                  className="filters"
-                  onSubmit={async e => {
-                    e.preventDefault();
-                    const form = e.currentTarget;
-                    const fd = new FormData(form);
-                    try {
-                      const created = await apiMutate(`/api/v1/orgs/${settingsData.org}/projects`, "POST", {
-                        name: String(fd.get("project_name") || ""),
-                      });
-                      setSettingsMsg(`Created project ${created.name}`);
-                      form.reset();
-                      switchProject(created.project);
-                      refresh(x => x + 1);
-                    } catch (err) {
-                      setSettingsErr((err as Error).message);
-                    }
-                  }}
-                >
-                  <label>
-                    New project name
-                    <input name="project_name" placeholder="payments-prod" required />
-                  </label>
-                  <Button type="submit">Create project</Button>
-                </form>
-              </>
-            )}
-
-            <h3>3. Services &amp; Integrations</h3>
-            {(settingsData.role === "org_admin" || settingsData.role === "sre_engineer") && (
-              <form
-                className="filters"
-                onSubmit={async e => {
-                  e.preventDefault();
-                  const form = e.currentTarget;
-                  const fd = new FormData(form);
-                  try {
-                    const s = await apiMutate(`/api/v1/projects/${settingsData.project}/services`, "POST", {
-                      name: String(fd.get("service_name") || ""),
-                    });
-                    setSettingsMsg(`Registered service ${s.name}`);
-                    form.reset();
-                    refresh(x => x + 1);
-                  } catch (err) {
-                    setSettingsErr((err as Error).message);
-                  }
-                }}
-              >
-                <label>
-                  Register service
-                  <input name="service_name" placeholder="billing-api" required />
-                </label>
-                <Button type="submit">Add service</Button>
-              </form>
-            )}
-            <div className="scroll">
-              <table>
-                <thead>
-                  <tr>
-                    {["Service", "Service ID", "Action"].map(x => (
-                      <th key={x}>{x}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {settingsData.services.map(s => (
-                    <tr key={s.service}>
-                      <td>
-                        <strong>{s.name}</strong>
-                      </td>
-                      <td>
-                        <code>{s.service}</code>
-                      </td>
-                      <td>
-                        {settingsData.role === "org_admin" || settingsData.role === "sre_engineer" ? (
-                          <button
-                            className="link"
-                            onClick={async () => {
-                              try {
-                                const res = await apiMutate(`/api/v1/services/${s.service}/integrations`, "POST");
-                                setIssuedKey(res);
-                                setSettingsMsg(`Issued integration key for ${s.name}`);
-                                refresh(x => x + 1);
-                              } catch (err) {
-                                setSettingsErr((err as Error).message);
-                              }
-                            }}
-                          >
-                            Issue integration key
-                          </button>
-                        ) : (
-                          "Read-only"
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            {issuedKey && (
-              <p className="muted" data-testid="issued-key">
-                New integration key (env <code>{issuedKey.environment}</code>, save now, shown once):{" "}
-                <code>{issuedKey.api_key}</code>
-              </p>
-            )}
-
-            {settingsData.integrations.length > 0 && (
-              <div className="scroll" style={{ marginTop: "0.75rem" }}>
-                <table>
-                  <thead>
-                    <tr>
-                      {["Integration", "Service", "Environment", "Active keys", "Actions"].map(x => (
-                        <th key={x}>{x}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {settingsData.integrations.map(ig => (
-                      <tr key={ig.integration}>
-                        <td>
-                          <code>{ig.integration}</code>
-                        </td>
-                        <td>{ig.service_name}</td>
-                        <td>
-                          <code>{ig.environment}</code>
-                        </td>
-                        <td>{ig.active_keys}</td>
-                        <td>
-                          {settingsData.role === "org_admin" || settingsData.role === "sre_engineer" ? (
-                            <div className="scope-controls">
-                              <button
-                                className="link"
-                                onClick={async () => {
-                                  try {
-                                    const res = await apiMutate(`/api/v1/integrations/${ig.integration}/rotate`, "POST");
-                                    setIssuedKey({ integration: res.integration, environment: ig.environment, api_key: res.api_key });
-                                    setSettingsMsg(`Rotated key for ${ig.service_name}`);
-                                    refresh(x => x + 1);
-                                  } catch (err) {
-                                    setSettingsErr((err as Error).message);
-                                  }
-                                }}
-                              >
-                                Rotate key
-                              </button>
-                              <Button
-                                type="button"
-                                variant="danger"
-                                onClick={async () => {
-                                  try {
-                                    await apiMutate(`/api/v1/integrations/${ig.integration}/revoke`, "POST");
-                                    setSettingsMsg(`Revoked keys for integration ${ig.integration}`);
-                                    refresh(x => x + 1);
-                                  } catch (err) {
-                                    setSettingsErr((err as Error).message);
-                                  }
-                                }}
-                              >
-                                Revoke keys
-                              </Button>
-                            </div>
-                          ) : (
-                            "Read-only"
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-
-            <h3>Session Security</h3>
-            <p className="muted">Revoke all active sessions for your account across browsers and tokens.</p>
-            <Button
-              type="button"
-              variant="danger"
-              onClick={async () => {
-                try {
-                  await apiMutate("/api/v1/auth/sessions/revoke-all", "POST");
-                  logout();
-                } catch (err) {
-                  setSettingsErr((err as Error).message);
-                }
-              }}
-            >
-              Revoke all sessions
-            </Button>
-
-            {settingsData.role === "org_admin" && (
-              <>
-                <h3>4. Organization Members &amp; Service Grants</h3>
-                <form
-                  className="filters"
-                  onSubmit={async e => {
-                    e.preventDefault();
-                    const form = e.currentTarget;
-                    const fd = new FormData(form);
-                    try {
-                      await apiMutate(`/api/v1/orgs/${settingsData.org}/members`, "POST", {
-                        email: String(fd.get("email") || ""),
-                        role: String(fd.get("role") || "viewer"),
-                        password: String(fd.get("password") || "") || undefined,
-                      });
-                      setSettingsMsg("Member role saved.");
-                      form.reset();
-                      refresh(x => x + 1);
-                    } catch (err) {
-                      setSettingsErr((err as Error).message);
-                    }
-                  }}
-                >
-                  <label>
-                    Member email
-                    <input name="email" type="email" placeholder="dev@sre.local" required />
-                  </label>
-                  <label>
-                    Role
-                    <select name="role" defaultValue="developer">
-                      <option value="org_admin">org_admin</option>
-                      <option value="sre_engineer">sre_engineer</option>
-                      <option value="developer">developer</option>
-                      <option value="viewer">viewer</option>
-                    </select>
-                  </label>
-                  <label>
-                    Password (new user)
-                    <input name="password" type="password" placeholder="Optional for existing" />
-                  </label>
-                  <Button type="submit">Add / update member</Button>
-                </form>
-
-                {settingsData.services.length > 0 && (
-                  <form
-                    className="filters"
-                    onSubmit={async e => {
-                      e.preventDefault();
-                      const fd = new FormData(e.currentTarget);
-                      try {
-                        await apiMutate(`/api/v1/projects/${settingsData.project}/grants`, "POST", {
-                          email: String(fd.get("grant_email") || ""),
-                          service: String(fd.get("grant_service") || ""),
-                        });
-                        setSettingsMsg("Service grant added.");
-                        refresh(x => x + 1);
-                      } catch (err) {
-                        setSettingsErr((err as Error).message);
-                      }
-                    }}
-                  >
-                    <label>
-                      Grant member email
-                      <input name="grant_email" type="email" placeholder="dev@sre.local" required />
-                    </label>
-                    <label>
-                      Service
-                      <select name="grant_service">
-                        {settingsData.services.map(s => (
-                          <option key={s.service} value={s.service}>
-                            {s.name}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <Button type="submit">Grant service access</Button>
-                  </form>
-                )}
-
-                {members.length > 0 && (
-                  <div className="scroll">
-                    <table>
-                      <thead>
-                        <tr>
-                          {["Email", "Role", "Actor ID"].map(x => (
-                            <th key={x}>{x}</th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {members.map(m => (
-                          <tr key={m.actor}>
-                            <td>{m.email}</td>
-                            <td>
-                              <StatusBadge status={m.role} />
-                            </td>
-                            <td>
-                              <code>{m.actor}</code>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </>
-            )}
-          </div>
+          <OnboardingSettingsPage
+            view={settingsView}
+            onChangeView={setSettingsView}
+            token={token}
+            me={me}
+            settingsData={settingsData}
+            members={members}
+            selectedServiceId={serviceId}
+            issuedKey={issuedKey}
+            settingsMsg={settingsMsg}
+            settingsErr={settingsErr}
+            onSetIssuedKey={setIssuedKey}
+            onSetMsg={setSettingsMsg}
+            onSetErr={setSettingsErr}
+            onSwitchProject={switchProject}
+            onSwitchService={switchService}
+            onNavigateTab={setTab}
+            onRefresh={() => refresh(x => x + 1)}
+            onLogout={() => {
+              scopeReqSeq.current += 1;
+              clearScopedData();
+              logout();
+            }}
+            apiMutate={apiMutate}
+          />
         )}
           </PageTransition>
         </main>

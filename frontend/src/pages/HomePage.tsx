@@ -1,7 +1,8 @@
 import React from "react";
+import balticDatacenterUrl from "../assets/real-baltic-datacenter.webp";
 import { ForecastCharts } from "../components/ForecastCharts";
 import { TraceWaterfall } from "../components/TraceWaterfall";
-import { EmptyState, IncidentRow, StatusBadge } from "../components/ui";
+import { Button, EmptyState, IncidentRow, StatusBadge } from "../components/ui";
 import { fmtNs, Forecast, ForecastReadiness, Health, IncidentSummary, Service, Span, Tab } from "../types";
 
 export function HomePage({
@@ -60,6 +61,37 @@ export function HomePage({
 
   return (
     <div className="home-stack">
+      <section className="home-overview-panel" aria-label="Active service overview">
+        <div className="home-overview-copy">
+          <div className="home-scope-line">
+            <span className="badge">{active ? `${active.organization} · ${active.name}` : "Workspace overview"}</span>
+            <StatusBadge
+              status={openIncidents.length > 0 ? "open" : summaryState === "ok" || summaryState === "healthy" ? "healthy" : "ready"}
+              label={openIncidents.length > 0 ? `${openIncidents.length} open` : summaryState}
+            />
+          </div>
+          <h2 className="home-overview-title">
+            {active ? `Monitor ${active.name}` : "Observability overview"}
+          </h2>
+          <p className="muted" style={{ margin: "0 0 1.1rem", maxWidth: "34rem" }}>
+            Track 2-second latency forecasts, inspect structured service logs, trace slow downstream spans, and review incident evidence from one scope.
+          </p>
+          <div className="hero-actions">
+            <Button type="button" onClick={() => onNavigateTab("logs")}>
+              Explore logs
+            </Button>
+            <Button type="button" variant="secondary" onClick={() => onNavigateTab("forecasts")}>
+              View forecasts
+            </Button>
+          </div>
+        </div>
+        <div className="home-overview-media" aria-hidden="true">
+          <img src={balticDatacenterUrl} alt="" className="home-overview-img" />
+          <div className="home-film-grain" />
+          <div className="home-overview-scrim" />
+        </div>
+      </section>
+
       <div className="cards" aria-label="Service summary">
         <div className="card">
           <span>Service health</span>
@@ -101,7 +133,7 @@ export function HomePage({
 
       <section aria-label="Main latency graph">
         <div className="hyp-head" style={{ marginBottom: "0.5rem" }}>
-          <h2 style={{ margin: 0 }}>Latency forecast &amp; request volume</h2>
+          <h2 style={{ margin: 0 }}>Live latency forecast</h2>
           <button type="button" className="link" onClick={() => onNavigateTab("forecasts")}>
             Open full Forecasts view
           </button>
@@ -111,7 +143,7 @@ export function HomePage({
             forecasts={forecasts}
             hovered={hoveredForecast}
             onHover={onHoverForecast}
-            showRequestChart={true}
+            showRequestChart={false}
           />
         ) : (
           <EmptyState
@@ -127,21 +159,6 @@ export function HomePage({
       </section>
 
       <div className="home-split">
-        <section aria-label="Recent trace waterfall">
-          <div className="hyp-head" style={{ marginBottom: "0.5rem" }}>
-            <h2 style={{ margin: 0 }}>Trace waterfall</h2>
-            <button type="button" className="link" onClick={() => onNavigateTab("traces")}>
-              Open Traces view
-            </button>
-          </div>
-          <TraceWaterfall
-            spans={spans}
-            serviceName={active?.name || "service"}
-            onOpenTrace={onOpenTrace}
-            onOpenSettings={() => onNavigateTab("settings")}
-          />
-        </section>
-
         <section aria-label="Incident queue">
           <div className="hyp-head" style={{ marginBottom: "0.5rem" }}>
             <h2 style={{ margin: 0 }}>Incident queue</h2>
@@ -178,6 +195,21 @@ export function HomePage({
               </table>
             </div>
           )}
+        </section>
+
+        <section aria-label="Recent trace waterfall">
+          <div className="hyp-head" style={{ marginBottom: "0.5rem" }}>
+            <h2 style={{ margin: 0 }}>Trace waterfall</h2>
+            <button type="button" className="link" onClick={() => onNavigateTab("traces")}>
+              Open Traces view
+            </button>
+          </div>
+          <TraceWaterfall
+            spans={spans}
+            serviceName={active?.name || "service"}
+            onOpenTrace={onOpenTrace}
+            onOpenSettings={() => onNavigateTab("settings")}
+          />
         </section>
       </div>
     </div>

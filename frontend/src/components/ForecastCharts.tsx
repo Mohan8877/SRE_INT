@@ -96,7 +96,7 @@ export function ForecastCharts({
         legend={
           <>
             <span>
-              <span className="chart-dot" style={{ background: "var(--aurora)" }} />
+              <span className="chart-dot" style={{ background: "var(--observed)" }} />
               Observed Mean Latency (ms, solid)
             </span>
             <span>
@@ -161,6 +161,7 @@ export function ForecastCharts({
             seg.length > 1 ? (
               <path
                 key={`fc-${idx}`}
+                className="chart-series-forecast"
                 d={linePath(seg.map(f => ({ x: xOf(f.target_bucket_ns), y: yLat(f.forecast_latency_mean_ms) })))}
                 fill="none"
                 stroke="var(--forecast)"
@@ -173,9 +174,10 @@ export function ForecastCharts({
             seg.length > 1 ? (
               <path
                 key={`obs-${idx}`}
+                className="chart-series-observed"
                 d={linePath(seg.map(f => ({ x: xOf(f.target_bucket_ns), y: yLat(f.actual_latency_mean_ms!) })))}
                 fill="none"
-                stroke="var(--aurora)"
+                stroke="var(--observed)"
                 strokeWidth={2.25}
               />
             ) : null
@@ -187,6 +189,7 @@ export function ForecastCharts({
             return (
               <g key={f.target_bucket_ns}>
                 <circle
+                  className="chart-series-forecast"
                   data-testid="forecast-point"
                   data-target={f.target_bucket_ns}
                   data-status={f.status}
@@ -202,12 +205,13 @@ export function ForecastCharts({
                 </circle>
                 {f.actual_latency_mean_ms !== null && (
                   <circle
+                    className="chart-series-observed"
                     data-testid="observed-point"
                     data-target={f.target_bucket_ns}
                     cx={cx}
                     cy={yLat(f.actual_latency_mean_ms)}
                     r={4}
-                    fill="var(--aurora)"
+                    fill="var(--observed)"
                     onMouseEnter={() => onHover(f)}
                   >
                     <title>{tip}</title>
@@ -231,13 +235,13 @@ export function ForecastCharts({
             <strong>Issued:</strong> {new Date(activePoint.issued_at).toISOString()}
           </span>
           <span>
-            <strong>Forecast:</strong> {activePoint.forecast_latency_mean_ms.toFixed(2)} ms
+            <strong style={{ color: "var(--forecast)" }}>Forecast:</strong> {activePoint.forecast_latency_mean_ms.toFixed(2)} ms
           </span>
           <span>
-            <strong>90% PI:</strong> [{activePoint.pi90_lower_ms.toFixed(2)}, {activePoint.pi90_upper_ms.toFixed(2)}] ms
+            <strong style={{ color: "var(--forecast)" }}>90% PI:</strong> [{activePoint.pi90_lower_ms.toFixed(2)}, {activePoint.pi90_upper_ms.toFixed(2)}] ms
           </span>
           <span>
-            <strong>Observed:</strong>{" "}
+            <strong style={{ color: "var(--observed)" }}>Observed:</strong>{" "}
             {activePoint.actual_latency_mean_ms !== null
               ? `${activePoint.actual_latency_mean_ms.toFixed(2)} ms`
               : "Pending"}
@@ -250,7 +254,7 @@ export function ForecastCharts({
           legend={
             <>
               <span>
-                <span className="chart-dot" style={{ background: "var(--aurora)" }} />
+                <span className="chart-dot" style={{ background: "var(--observed)" }} />
                 Observed Request Count (req/bucket, solid)
               </span>
               <span>
@@ -277,6 +281,7 @@ export function ForecastCharts({
               seg.length > 1 ? (
                 <path
                   key={`req-fc-${idx}`}
+                  className="chart-series-forecast"
                   d={linePath(seg.map(f => ({ x: xOf(f.target_bucket_ns), y: yReq(f.forecast_request_count) })))}
                   fill="none"
                   stroke="var(--forecast)"
@@ -289,18 +294,19 @@ export function ForecastCharts({
               seg.length > 1 ? (
                 <path
                   key={`req-obs-${idx}`}
+                  className="chart-series-observed"
                   d={linePath(seg.map(f => ({ x: xOf(f.target_bucket_ns), y: yReq(f.actual_request_count ?? 0) })))}
                   fill="none"
-                  stroke="var(--aurora)"
+                  stroke="var(--observed)"
                   strokeWidth={2}
                 />
               ) : null
             )}
             {sorted.map(f => (
               <g key={`req-${f.target_bucket_ns}`}>
-                <circle cx={xOf(f.target_bucket_ns)} cy={yReq(f.forecast_request_count)} r={4} fill="var(--forecast)" />
+                <circle className="chart-series-forecast" cx={xOf(f.target_bucket_ns)} cy={yReq(f.forecast_request_count)} r={4} fill="var(--forecast)" />
                 {f.actual_request_count !== null && (
-                  <circle cx={xOf(f.target_bucket_ns)} cy={yReq(f.actual_request_count)} r={3.5} fill="var(--aurora)" />
+                  <circle className="chart-series-observed" cx={xOf(f.target_bucket_ns)} cy={yReq(f.actual_request_count)} r={3.5} fill="var(--observed)" />
                 )}
               </g>
             ))}

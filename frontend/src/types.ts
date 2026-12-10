@@ -90,7 +90,47 @@ export type Health = {
   }[];
 };
 
-export type Tab = "home" | "logs" | "metrics" | "forecasts" | "traces" | "deployments" | "health" | "incidents" | "settings";
+export type Tab = "home" | "logs" | "metrics" | "forecasts" | "traces" | "deployments" | "health" | "external" | "incidents" | "settings" | "about";
+
+export type ExternalData = {
+  service: string;
+  name: string;
+  organization: string;
+  total_events: number;
+  events_per_minute: number;
+  by_type: { type: string; count: number }[];
+  by_domain: { domain: string; count: number }[];
+  activity_trend: { bucket_utc: string; count: number }[];
+  github_health: {
+    provider: string;
+    indicator: string;
+    description: string;
+    updated_at: string;
+    components: { id: string; name: string; status: string; updated_at: string }[];
+  } | null;
+  external_incidents: {
+    incident_id: string;
+    provider: string;
+    origin: string;
+    name: string;
+    status: string;
+    impact: string;
+    created_at: string;
+    updated_at: string;
+    resolved_at: string | null;
+    update_body: string;
+  }[];
+  sync: {
+    status: string;
+    last_seen_at: string | null;
+    events_accepted: number;
+    last_signal_type: string | null;
+  };
+  ml_compatibility: {
+    status: string;
+    message: string;
+  };
+};
 
 export type Forecast = {
   id: number;
@@ -211,9 +251,21 @@ export function fmtNs(ns: string) {
 }
 
 export async function json(path: string, options: RequestInit = {}) {
-  const r = await fetch(path, { cache: "no-store", ...options });
+  let r: Response;
+  try {
+    r = await fetch(path, { cache: "no-store", ...options });
+  } catch (err) {
+    if ((err as Error)?.name === "AbortError") throw err;
+    throw new Error("Backend unavailable: could not reach the server.");
+  }
   if (!r.ok) {
-    throw new Error(r.status === 401 ? "Sign in with a valid account." : "Could not load the requested data.");
+    if (r.status === 401) throw new Error("Sign in with a valid account.");
+    if (r.status === 403) throw new Error("Access denied: you do not have permission for this resource.");
+    if (r.status === 404) throw new Error("Not found: the requested resource does not exist in this scope.");
+    if (r.status === 502 || r.status === 503 || r.status === 504) {
+      throw new Error("Backend unavailable: the server could not complete this request.");
+    }
+    throw new Error(`Could not load the requested data (HTTP ${r.status}).`);
   }
   return r.json();
 }

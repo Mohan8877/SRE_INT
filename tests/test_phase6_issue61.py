@@ -54,6 +54,7 @@ def main():
         page.get_by_role("tab", name="Onboarding & Settings").click()
         panel = page.get_by_label("Onboarding and settings")
         expect(panel).to_be_visible()
+        panel.get_by_role("tab", name="Manage settings").click()
 
         # Create new project
         panel.get_by_label("New project name").fill(proj_name)
@@ -149,6 +150,7 @@ def main():
         expect(page.get_by_test_id("active-role")).to_have_text("viewer")
         page.get_by_role("tab", name="Onboarding & Settings").click()
         vpanel = page.get_by_label("Onboarding and settings")
+        vpanel.get_by_role("tab", name="Manage settings").click()
         expect(vpanel).to_contain_text("Read-only: Organization Admin role required")
         expect(vpanel.get_by_label("Project name")).to_be_disabled()
         expect(vpanel.get_by_role("button", name="Save settings")).to_have_count(0)

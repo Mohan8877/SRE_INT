@@ -4,6 +4,7 @@ import os
 import re
 import secrets
 import time
+from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from uuid import UUID
@@ -37,6 +38,7 @@ from .email_delivery import build_reset_url, send_password_reset_email, smtp_con
 from .erasure import purge_org_db, record_erasure, verify_reopen_gate
 from .shared import STREAM, database, queue, scope
 from .incident_intelligence import build_timeline, rank_root_causes
+from .pdf_report import render_report_pdf
 from .shared import (
     ALL_STREAMS,
     DEPLOYMENTS_STREAM,
@@ -54,7 +56,37 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(docs_url=None, redoc_url=None, lifespan=lifespan)
+from fastapi.openapi.utils import get_openapi
+
+
+app = FastAPI(
+    title="SRE Intelligence API",
+    docs_url="/docs",
+    redoc_url="/redoc",
+    lifespan=lifespan,
+)
+
+
+def custom_openapi():
+    """Attach HTTP Bearer auth schema so Swagger UI exposes the Authorize button."""
+    if app.openapi_schema:
+        return app.openapi_schema
+    schema = get_openapi(
+        title=app.title,
+        version=app.version,
+        routes=app.routes,
+    )
+    schema.setdefault("components", {}).setdefault("securitySchemes", {})["BearerAuth"] = {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+    }
+    schema["security"] = [{"BearerAuth": []}]
+    app.openapi_schema = schema
+    return app.openapi_schema
+
+
+app.openapi = custom_openapi
 signer = URLSafeTimedSerializer(os.environ["SIGNING_KEY"])
 hasher = PasswordHasher()
 dummy_hash = hasher.hash(secrets.token_hex(16))
@@ -999,6 +1031,134 @@ def service_health(service: UUID, request: Request):
     }
 
 
+def _parse_external_log(body: str) -> dict | None:
+    """Parse JSON external provider logs (e.g. github_status)."""
+    if not body:
+        return None
+    try:
+        payload = json.loads(body)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    src = str(payload.get("source") or "")
+    if src.startswith("github_status"):
+        return payload
+    return None
+
+
+@app.get("/api/v1/services/{service}/external")
+def service_external(service: UUID, request: Request):
+    user = actor(request)
+    with database() as db:
+        allowed = require_service(db, user, service)
+        scope(db, allowed)
+        log_rows = db.execute(
+            """SELECT event_ns, body, severity
+            FROM log_events
+            WHERE service=%s
+            ORDER BY event_ns DESC, id DESC
+            LIMIT 1500""",
+            (service,),
+        ).fetchall()
+        heartbeats = db.execute(
+            """SELECT integration::text AS integration, last_seen_at, last_signal_type, events_accepted,
+            (extract(epoch FROM (now() - last_seen_at)) <= 120) AS connected
+            FROM integration_heartbeats WHERE service=%s ORDER BY last_seen_at DESC""",
+            (service,),
+        ).fetchall()
+
+    now_ns = time.time_ns()
+    one_min_ago_ns = now_ns - 60 * 1_000_000_000
+    fifteen_min_ago_ns = now_ns - 15 * 60 * 1_000_000_000
+
+    total_events = 0
+    events_last_min = 0
+    type_counts: Counter[str] = Counter()
+    domain_counts: Counter[str] = Counter()
+    minute_counts: Counter[str] = Counter()
+    github_health = None
+    incidents_by_id: dict[str, dict] = {}
+
+    for row in log_rows:
+        payload = _parse_external_log(str(row["body"] or ""))
+        if not payload:
+            continue
+        src = str(payload.get("source") or "")
+
+        total_events += 1
+        ns = int(row["event_ns"])
+        if ns >= one_min_ago_ns:
+            events_last_min += 1
+        if ns >= fifteen_min_ago_ns:
+            bucket_dt = datetime.fromtimestamp((ns // 1_000_000_000 // 60) * 60, tz=timezone.utc)
+            minute_counts[bucket_dt.strftime("%H:%M")] += 1
+
+        if src == "github_status_summary":
+            type_counts["github_summary"] += 1
+            if github_health is None:
+                github_health = {
+                    "provider": "github",
+                    "indicator": payload.get("indicator", "unknown"),
+                    "description": payload.get("description", ""),
+                    "updated_at": payload.get("updated_at"),
+                    "components": payload.get("components") or [],
+                }
+        elif src == "github_status_incident":
+            type_counts["github_incident"] += 1
+            inc_id = str(payload.get("incident_id") or "")
+            if inc_id and inc_id not in incidents_by_id:
+                incidents_by_id[inc_id] = {
+                    "incident_id": inc_id,
+                    "provider": str(payload.get("provider") or "github"),
+                    "origin": "external_provider",
+                    "name": str(payload.get("name") or "GitHub Status Incident"),
+                    "status": str(payload.get("status") or "unknown"),
+                    "impact": str(payload.get("impact") or "minor"),
+                    "created_at": payload.get("created_at"),
+                    "updated_at": payload.get("updated_at"),
+                    "resolved_at": payload.get("resolved_at"),
+                    "update_body": str(payload.get("update_body") or ""),
+                }
+
+    latest_hb = heartbeats[0] if heartbeats else None
+    if not latest_hb:
+        sync_status = "disconnected"
+    elif latest_hb["connected"]:
+        sync_status = "connected"
+    else:
+        sync_status = "stale"
+
+    return {
+        "service": str(service),
+        "name": allowed["name"],
+        "organization": allowed["organization"],
+        "total_events": total_events,
+        "events_per_minute": events_last_min,
+        "by_type": [{"type": k, "count": v} for k, v in type_counts.most_common(10)],
+        "by_domain": [{"domain": k, "count": v} for k, v in domain_counts.most_common(10)],
+        "activity_trend": [
+            {"bucket_utc": k, "count": minute_counts[k]} for k in sorted(minute_counts.keys())
+        ],
+        "github_health": github_health,
+        "external_incidents": list(incidents_by_id.values())[:20],
+        "sync": {
+            "status": sync_status,
+            "last_seen_at": (
+                latest_hb["last_seen_at"].isoformat()
+                if latest_hb and hasattr(latest_hb["last_seen_at"], "isoformat")
+                else (str(latest_hb["last_seen_at"]) if latest_hb else None)
+            ),
+            "events_accepted": latest_hb["events_accepted"] if latest_hb else 0,
+            "last_signal_type": latest_hb["last_signal_type"] if latest_hb else None,
+        },
+        "ml_compatibility": {
+            "status": "unscored_unsupported",
+            "message": "HDFS Transformer and orders-api Isolation Forest/GRU are not applied to external telemetry.",
+        },
+    }
+
+
 @app.get("/api/v1/models")
 def list_models(request: Request):
     actor(request)
@@ -1549,6 +1709,43 @@ def download_report(report_id: UUID, request: Request):
         content=json.dumps(payload, indent=2, default=str),
         media_type="application/json",
         headers={"Content-Disposition": f'attachment; filename="incident-{rep["incident_id"]}-v{rep["version"]}.json"'},
+    )
+
+
+@app.get("/api/v1/reports/{report_id}/download/pdf")
+def download_report_pdf(report_id: UUID, request: Request):
+    user = actor(request)
+    with database() as db:
+        rep = _find_report(db, user, report_id)
+        inc_snap = (rep.get("snapshot") or {}).get("incident") or {}
+        org_row = (
+            db.execute("SELECT name FROM organizations WHERE id=%s", (inc_snap.get("org"),)).fetchone()
+            if inc_snap.get("org")
+            else None
+        )
+        proj_row = (
+            db.execute("SELECT name FROM projects WHERE id=%s", (inc_snap.get("project"),)).fetchone()
+            if inc_snap.get("project")
+            else None
+        )
+        svc_row = (
+            db.execute("SELECT name FROM services WHERE id=%s", (rep["service"],)).fetchone()
+            if rep.get("service")
+            else None
+        )
+    pdf_bytes = render_report_pdf(
+        rep,
+        org_name=org_row["name"] if org_row else "",
+        project_name=proj_row["name"] if proj_row else "",
+        service_name=svc_row["name"] if svc_row else "",
+    )
+    safe_inc = re.sub(r"[^A-Za-z0-9_-]+", "-", str(rep["incident_id"])).strip("-") or "report"
+    safe_ver = int(rep["version"])
+    filename = f"incident-{safe_inc}-v{safe_ver}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
@@ -2118,3 +2315,4 @@ def home():
 
 
 app.mount("/assets", StaticFiles(directory="frontend/dist/assets"), name="assets")
+app.mount("/images", StaticFiles(directory="frontend/dist/images"), name="images")

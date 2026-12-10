@@ -31,6 +31,9 @@ def main():
 
         signin("A")
         expect(page.get_by_role("heading", name="Service overview")).to_be_visible()
+        proj_sel = page.get_by_test_id("active-scope").get_by_label("Project")
+        if proj_sel.locator("option", has_text="Default Project").count() > 0:
+            proj_sel.select_option(label="Default Project")
 
         # Navigate to Incident Center and filter by service/environment/status
         page.get_by_role("tab", name="Incidents").click()

@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import httpx
+from PIL import Image
 from playwright.sync_api import expect, sync_playwright
 
 cfg = dict(line.split("=", 1) for line in Path(".env").read_text().splitlines())
@@ -63,38 +64,71 @@ def main():
             args=["--disable-dev-shm-usage", "--renderer-process-limit=1"],
         )
 
-        # 1. Desktop 1440px verification + screenshots
-        ctx_d = browser.new_context(viewport={"width": 1440, "height": 900}, ignore_https_errors=True)
+        # 1. Desktop 1440px verification + animated WebP capture + screenshots
+        ctx_d = browser.new_context(
+            viewport={"width": 1440, "height": 900},
+            ignore_https_errors=True,
+        )
         page = ctx_d.new_page()
         page.goto(f"{BASE}/")
-        expect(page.get_by_role("heading", name="See where the slowdown starts.")).to_be_visible()
-        expect(page.get_by_text("250.0 ms").first).to_be_visible()
-        expect(page.get_by_text("247.9 ms").first).to_be_visible()
+        expect(page.get_by_role("heading", name="SRE Intelligence")).to_be_visible()
+        expect(page.get_by_text("Monitor your services. Trace slow requests. Investigate incidents.")).to_be_visible()
         assert not page.evaluate("document.documentElement.scrollWidth > window.innerWidth"), "Desktop landing overflow"
 
-        # Interactive investigation: Request -> Downstream call
+        # Capture hero motion frames + Landing -> /login transition into animated WebP
+        frames = []
+        for i in range(5):
+            f_path = OUT_DIR / f"_rec_{i}.png"
+            page.screenshot(path=str(f_path))
+            frames.append(Image.open(f_path).convert("RGB"))
+            page.wait_for_timeout(250)
+
+        # Verify Pause/Play motion control works
+        motion_btn = page.get_by_role("button", name="Pause background motion")
+        motion_btn.click()
+        expect(page.get_by_role("button", name="Play background motion")).to_be_visible()
+        page.get_by_role("button", name="Play background motion").click()
+
+        # Scroll to Trace section and test interactive investigation: Request -> Downstream call
+        page.get_by_role("link", name="Explore the platform").click()
+        page.wait_for_timeout(400)
+        page.get_by_role("button", name="Request").scroll_into_view_if_needed()
         page.get_by_role("button", name="Request").click()
         expect(page.get_by_test_id("example-explanation")).to_contain_text("2.1 ms self-time")
         page.get_by_role("button", name="Downstream call").focus()
         page.keyboard.press("Enter")
         expect(page.get_by_test_id("example-explanation")).to_contain_text("Checkout occupied 247.9 ms of the 250.0 ms request.")
-        page.screenshot(path=str(OUT_DIR / "pass2_landing_desktop.png"), full_page=True)
+        page.evaluate("window.scrollTo(0, 0)")
+        page.wait_for_timeout(600)
+        page.screenshot(path=str(OUT_DIR / "pass3_landing_desktop.png"), full_page=True)
 
-        # Login screen
+        # Login screen (shows transition from landing -> /login in recording)
         page.get_by_role("button", name="Sign in").first.click()
+        for j in range(5, 8):
+            f_path = OUT_DIR / f"_rec_{j}.png"
+            page.screenshot(path=str(f_path))
+            frames.append(Image.open(f_path).convert("RGB"))
+            page.wait_for_timeout(120)
         expect(page.get_by_role("heading", name="Sign in")).to_be_visible()
         assert not page.evaluate("document.documentElement.scrollWidth > window.innerWidth"), "Desktop login overflow"
-        page.screenshot(path=str(OUT_DIR / "pass2_login_desktop.png"), full_page=True)
+        page.screenshot(path=str(OUT_DIR / "pass3_login_desktop.png"), full_page=True)
+
+        rec_path = OUT_DIR / "hero_and_nav_transition.webp"
+        frames[0].save(rec_path, save_all=True, append_images=frames[1:], duration=280, loop=0)
+        for p_tmp in OUT_DIR.glob("_rec_*.png"):
+            p_tmp.unlink(missing_ok=True)
+        print("RECORDING_SAVED:", rec_path)
 
         # Sign in -> /home
         page.get_by_label("Email").fill("operator-a@sre.local")
         page.get_by_label("Password").fill(cfg["A_PASSWORD"])
         page.get_by_role("button", name="Sign in").click()
         expect(page.get_by_role("heading", name="Service overview")).to_be_visible()
+        page.get_by_test_id("active-scope").get_by_label("Project").select_option(label="Default Project")
         page.get_by_test_id("active-scope").get_by_label("Service").select_option(label="orders-api")
-        page.wait_for_timeout(800)
+        expect(page.get_by_role("img", name="Latency forecast chart")).to_be_visible()
         assert not page.evaluate("document.documentElement.scrollWidth > window.innerWidth"), "Desktop home overflow"
-        page.screenshot(path=str(OUT_DIR / "pass2_home_desktop.png"), full_page=True)
+        page.screenshot(path=str(OUT_DIR / "pass3_home_desktop.png"), full_page=True)
 
         # Switch back to checkout and test Home-to-Trace navigation via TraceWaterfall
         page.get_by_test_id("active-scope").get_by_label("Service").select_option(label="checkout")
@@ -111,14 +145,14 @@ def main():
         ctx_m = browser.new_context(viewport={"width": 390, "height": 844}, ignore_https_errors=True)
         mpage = ctx_m.new_page()
         mpage.goto(f"{BASE}/")
-        expect(mpage.get_by_role("heading", name="See where the slowdown starts.")).to_be_visible()
+        expect(mpage.get_by_role("heading", name="SRE Intelligence")).to_be_visible()
         assert not mpage.evaluate("document.documentElement.scrollWidth > window.innerWidth"), "Mobile landing overflow"
-        mpage.screenshot(path=str(OUT_DIR / "pass2_landing_mobile.png"), full_page=True)
+        mpage.screenshot(path=str(OUT_DIR / "pass3_landing_mobile.png"), full_page=True)
 
         mpage.get_by_role("button", name="Sign in").first.click()
         expect(mpage.get_by_role("heading", name="Sign in")).to_be_visible()
         assert not mpage.evaluate("document.documentElement.scrollWidth > window.innerWidth"), "Mobile login overflow"
-        mpage.screenshot(path=str(OUT_DIR / "pass2_login_mobile.png"), full_page=True)
+        mpage.screenshot(path=str(OUT_DIR / "pass3_login_mobile.png"), full_page=True)
 
         mpage.get_by_label("Email").fill("operator-a@sre.local")
         mpage.get_by_label("Password").fill(cfg["A_PASSWORD"])
@@ -126,7 +160,7 @@ def main():
         expect(mpage.get_by_role("heading", name="Service overview")).to_be_visible()
         mpage.wait_for_timeout(700)
         assert not mpage.evaluate("document.documentElement.scrollWidth > window.innerWidth"), "Mobile home overflow"
-        mpage.screenshot(path=str(OUT_DIR / "pass2_home_mobile.png"), full_page=True)
+        mpage.screenshot(path=str(OUT_DIR / "pass3_home_mobile.png"), full_page=True)
 
         # Open mobile drawer, press Escape, verify focus returns to Menu button
         menu_btn = mpage.get_by_role("button", name="Open navigation menu")

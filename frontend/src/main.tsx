@@ -15,6 +15,24 @@ function normalizeRoute(pathname: string): Route {
   return "/";
 }
 
+function TitleReveal({ onDone }: { onDone: () => void }) {
+  useEffect(() => {
+    const id = window.setTimeout(onDone, 1380);
+    return () => window.clearTimeout(id);
+  }, [onDone]);
+
+  return (
+    <div
+      className="title-reveal-overlay"
+      data-testid="login-title-reveal"
+      role="status"
+      aria-label="Opening SRE Intelligence workspace"
+    >
+      <div className="title-reveal-wordmark">SRE Intelligence</div>
+    </div>
+  );
+}
+
 function App() {
   const params = new URLSearchParams(window.location.search);
   const initialResetToken = params.get("reset_token") || "";
@@ -32,6 +50,7 @@ function App() {
   const [resetToken, setResetToken] = useState(initialResetToken);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [showLoginReveal, setShowLoginReveal] = useState(false);
 
   useEffect(() => {
     const onPop = () => {
@@ -77,12 +96,17 @@ function App() {
   }
 
   function handleAuthSuccess(accessToken: string) {
+    const reduced =
+      typeof window !== "undefined" &&
+      Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+    setShowLoginReveal(!reduced);
     setToken(accessToken);
     setRoute("/home");
     window.history.replaceState(null, "", `/home${window.location.search}`);
   }
 
   async function logout() {
+    setShowLoginReveal(false);
     try {
       await json("/api/v1/auth/logout", { method: "POST" });
     } catch {
@@ -103,7 +127,14 @@ function App() {
   }
 
   if (token) {
-    return <Dashboard key={token} token={token} logout={logout} />;
+    return (
+      <>
+        <div style={showLoginReveal ? { visibility: "hidden" } : undefined}>
+          <Dashboard key={token} token={token} logout={logout} />
+        </div>
+        {showLoginReveal && <TitleReveal onDone={() => setShowLoginReveal(false)} />}
+      </>
+    );
   }
 
   if (route === "/" && !resetToken && !hasDeepLink) {

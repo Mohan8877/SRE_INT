@@ -73,7 +73,7 @@ export function TraceWaterfall({
                   style={{
                     left: `${leftPct.toFixed(1)}%`,
                     width: `${widthPct.toFixed(1)}%`,
-                    background: isErr ? "var(--crimson)" : isChild ? "var(--forecast)" : "var(--aurora)",
+                    background: isErr ? "var(--critical)" : isChild ? "var(--secondary-accent)" : "var(--observed)",
                   }}
                 />
               </span>

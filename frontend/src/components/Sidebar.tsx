@@ -1,6 +1,21 @@
 import React, { useEffect, useRef } from "react";
 import { Tab } from "../types";
-import { Button, StatusBadge } from "./ui";
+import {
+  AboutIcon,
+  CollapseIcon,
+  DeploymentsIcon,
+  ExternalIcon,
+  ForecastsIcon,
+  HealthIcon,
+  HomeIcon,
+  IncidentsIcon,
+  LogsIcon,
+  MetricsIcon,
+  SettingsIcon,
+  SignOutIcon,
+  TracesIcon,
+} from "./Icons";
+import { Button } from "./ui";
 
 const MAIN_ITEMS: { id: Tab; label: string }[] = [
   { id: "home", label: "Home" },
@@ -14,7 +29,55 @@ const TELEMETRY_ITEMS: { id: Tab; label: string }[] = [
   { id: "traces", label: "Traces" },
   { id: "deployments", label: "Deployments" },
   { id: "health", label: "Health" },
+  { id: "external", label: "External Feeds" },
 ];
+
+const TAB_ICONS: Record<Tab, React.ComponentType<{ size?: number }>> = {
+  home: HomeIcon,
+  forecasts: ForecastsIcon,
+  incidents: IncidentsIcon,
+  logs: LogsIcon,
+  metrics: MetricsIcon,
+  traces: TracesIcon,
+  deployments: DeploymentsIcon,
+  health: HealthIcon,
+  external: ExternalIcon,
+  about: AboutIcon,
+  settings: SettingsIcon,
+};
+
+function NavButton({
+  id,
+  label,
+  active,
+  collapsed,
+  onSelect,
+}: {
+  id: Tab;
+  label: string;
+  active: boolean;
+  collapsed: boolean;
+  onSelect: (t: Tab) => void;
+}) {
+  const Icon = TAB_ICONS[id];
+  return (
+    <button
+      type="button"
+      role="tab"
+      aria-selected={active}
+      aria-current={active ? "page" : undefined}
+      aria-label={label}
+      data-tooltip={collapsed ? label : undefined}
+      className={`sidebar-item${active ? " active" : ""}`}
+      onClick={() => onSelect(id)}
+    >
+      <span className="sidebar-icon" aria-hidden="true">
+        <Icon />
+      </span>
+      <span className="sidebar-text">{label}</span>
+    </button>
+  );
+}
 
 function SidebarContent({
   tab,
@@ -24,6 +87,8 @@ function SidebarContent({
   onLogout,
   traceFilter,
   onClearTraceFilter,
+  collapsed = false,
+  onToggleCollapse,
 }: {
   tab: Tab;
   onSelect: (t: Tab) => void;
@@ -32,51 +97,53 @@ function SidebarContent({
   onLogout: () => void;
   traceFilter: string;
   onClearTraceFilter: () => void;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
 }) {
   return (
     <>
       <div>
-        <strong className="wordmark" style={{ display: "block", padding: "0.2rem 0.6rem" }}>
-          SRE Intelligence
+        <strong
+          className="wordmark"
+          title="SRE Intelligence"
+          style={{ display: "block", padding: collapsed ? "0.2rem 0" : "0.2rem 0.6rem", textAlign: collapsed ? "center" : "left" }}
+        >
+          {collapsed ? "SRE" : "SRE Intelligence"}
         </strong>
 
         <nav aria-label="Primary navigation" role="tablist">
           <div className="sidebar-group">
-            <span className="sidebar-label">Main</span>
+            {!collapsed && <span className="sidebar-label">Main</span>}
             {MAIN_ITEMS.map(item => (
-              <button
+              <NavButton
                 key={item.id}
-                type="button"
-                role="tab"
-                aria-selected={tab === item.id}
-                className={`sidebar-item ${tab === item.id ? "active" : ""}`}
-                onClick={() => onSelect(item.id)}
-              >
-                {item.label}
-              </button>
+                id={item.id}
+                label={item.label}
+                active={tab === item.id}
+                collapsed={collapsed}
+                onSelect={onSelect}
+              />
             ))}
           </div>
 
           <div className="sidebar-group">
-            <span className="sidebar-label">Telemetry</span>
+            {!collapsed && <span className="sidebar-label">Telemetry</span>}
             {TELEMETRY_ITEMS.map(item => (
-              <button
+              <NavButton
                 key={item.id}
-                type="button"
-                role="tab"
-                aria-selected={tab === item.id}
-                className={`sidebar-item ${tab === item.id ? "active" : ""}`}
-                onClick={() => onSelect(item.id)}
-              >
-                {item.label}
-              </button>
+                id={item.id}
+                label={item.label}
+                active={tab === item.id}
+                collapsed={collapsed}
+                onSelect={onSelect}
+              />
             ))}
           </div>
 
-          {traceFilter && (
+          {traceFilter && !collapsed && (
             <div className="sidebar-group">
               <button type="button" className="sidebar-item" onClick={onClearTraceFilter}>
-                Clear trace filter ({traceFilter.slice(0, 8)}…)
+                <span className="sidebar-text">Clear trace filter ({traceFilter.slice(0, 8)}…)</span>
               </button>
             </div>
           )}
@@ -84,30 +151,61 @@ function SidebarContent({
       </div>
 
       <div className="sidebar-footer">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "settings"}
-          className={`sidebar-item ${tab === "settings" ? "active" : ""}`}
-          onClick={() => onSelect("settings")}
-        >
-          Onboarding &amp; Settings
-        </button>
-        <div style={{ padding: "0.25rem 0.6rem", display: "grid", gap: "0.35rem" }}>
-          {email && (
-            <span className="muted" style={{ fontSize: "0.8rem", wordBreak: "break-all" }}>
-              {email}
-            </span>
-          )}
-          <div>
-            <span className="badge" data-testid="active-role">
-              {role}
-            </span>
+        <NavButton
+          id="about"
+          label="About & How to use"
+          active={tab === "about"}
+          collapsed={collapsed}
+          onSelect={onSelect}
+        />
+        <NavButton
+          id="settings"
+          label="Onboarding & Settings"
+          active={tab === "settings"}
+          collapsed={collapsed}
+          onSelect={onSelect}
+        />
+        {!collapsed && (
+          <div style={{ padding: "0.25rem 0.6rem", display: "grid", gap: "0.35rem" }}>
+            {email && (
+              <span className="muted" style={{ fontSize: "0.8rem", wordBreak: "break-all" }}>
+                {email}
+              </span>
+            )}
+            <div>
+              <span className="badge" data-testid="active-role">
+                {role}
+              </span>
+            </div>
           </div>
+        )}
+        <div className="sidebar-footer-actions">
+          <button
+            type="button"
+            className="sidebar-item"
+            aria-label="Sign out"
+            data-tooltip={collapsed ? "Sign out" : undefined}
+            onClick={onLogout}
+          >
+            <span className="sidebar-icon" aria-hidden="true">
+              <SignOutIcon />
+            </span>
+            <span className="sidebar-text">Sign out</span>
+          </button>
+          {onToggleCollapse && (
+            <button
+              type="button"
+              className="sidebar-collapse-btn"
+              data-testid="sidebar-collapse-toggle"
+              aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+              aria-expanded={!collapsed}
+              data-tooltip={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+              onClick={onToggleCollapse}
+            >
+              <CollapseIcon size={18} />
+            </button>
+          )}
         </div>
-        <Button type="button" variant="secondary" onClick={onLogout}>
-          Sign out
-        </Button>
       </div>
     </>
   );
@@ -124,6 +222,8 @@ export function Sidebar({
   drawerOpen,
   onCloseDrawer,
   returnFocusRef,
+  collapsed = false,
+  onToggleCollapse,
 }: {
   tab: Tab;
   onSelect: (t: Tab) => void;
@@ -135,6 +235,8 @@ export function Sidebar({
   drawerOpen: boolean;
   onCloseDrawer: () => void;
   returnFocusRef: React.RefObject<HTMLButtonElement | null>;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
 }) {
   const closeBtnRef = useRef<HTMLButtonElement>(null);
 
@@ -159,7 +261,7 @@ export function Sidebar({
 
   return (
     <>
-      <aside className="sidebar" aria-label="Sidebar">
+      <aside className={`sidebar${collapsed ? " is-collapsed" : ""}`} aria-label="Sidebar">
         <SidebarContent
           tab={tab}
           onSelect={onSelect}
@@ -168,6 +270,8 @@ export function Sidebar({
           onLogout={onLogout}
           traceFilter={traceFilter}
           onClearTraceFilter={onClearTraceFilter}
+          collapsed={collapsed}
+          onToggleCollapse={onToggleCollapse}
         />
       </aside>
 
