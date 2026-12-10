@@ -22,7 +22,7 @@ services:
     <<: *app
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     command: [uvicorn, backend.api:app, --host, 0.0.0.0, --port, "8443", --ssl-certfile, /cert.pem, --ssl-keyfile, /key.pem]
-    environment: {PG_READER: "${PG_READER}", REDIS_PASS: "${REDIS_PASS}", SIGNING_KEY: "${SIGNING_KEY}", UI_ORIGIN: "https://localhost:${UI_PORT:-18443}", PUBLIC_APP_URL: "${PUBLIC_APP_URL:-}", SMTP_HOST: "${SMTP_HOST:-}", SMTP_PORT: "${SMTP_PORT:-587}", SMTP_USER: "${SMTP_USER:-}", SMTP_PASSWORD: "${SMTP_PASSWORD:-}", SMTP_FROM: "${SMTP_FROM:-}", SMTP_TLS: "${SMTP_TLS:-starttls}", RESET_OUTBOX_ENABLED: "${RESET_OUTBOX_ENABLED:-0}", ERASURE_REPLICA_DIR: "${ERASURE_REPLICA_DIR:-}", REQUIRE_RECONCILE_GATE: "${REQUIRE_RECONCILE_GATE:-0}"}
+    environment: {PG_READER: "${PG_READER}", REDIS_PASS: "${REDIS_PASS}", SIGNING_KEY: "${SIGNING_KEY}", UI_ORIGIN: "${UI_ORIGIN:-https://localhost:${UI_PORT:-18443}}", PUBLIC_APP_URL: "${PUBLIC_APP_URL:-}", SMTP_HOST: "${SMTP_HOST:-}", SMTP_PORT: "${SMTP_PORT:-587}", SMTP_USER: "${SMTP_USER:-}", SMTP_PASSWORD: "${SMTP_PASSWORD:-}", SMTP_FROM: "${SMTP_FROM:-}", SMTP_TLS: "${SMTP_TLS:-starttls}", RESET_OUTBOX_ENABLED: "${RESET_OUTBOX_ENABLED:-0}", ERASURE_REPLICA_DIR: "${ERASURE_REPLICA_DIR:-}", REQUIRE_RECONCILE_GATE: "${REQUIRE_RECONCILE_GATE:-0}"}
     ports: ["127.0.0.1:${UI_PORT:-18443}:8443"]
     volumes: [./.local/cert.pem:/cert.pem:ro, ./.local/key.pem:/key.pem:ro, "${ERASURE_DIR:-./.local/erasures}:/app/.local/erasures", "${ERASURE_REPLICA_HOST_DIR:-./.local/erasure-replica}:/app/.local/erasure-replica"]
     depends_on: {seed: {condition: service_completed_successfully}, redis: {condition: service_started}}
