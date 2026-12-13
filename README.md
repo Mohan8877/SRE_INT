@@ -114,7 +114,7 @@ docker compose up -d --wait
 `scripts/setup.sh` generates strong random secrets in your local `.env` (never committed), creates local TLS certs in `.local/cert.pem` and `.local/key.pem`, installs test dependencies into `.venv/`, builds `frontend/dist/` from `package-lock.json`, and builds the `sre-checkout-app:phase1` image.
 
 ### 2. Open the App & Sign In
-- Open **[https://localhost:18443](https://sre-intelligence.duckdns.org/)** (trust or accept `.local/cert.pem`).
+- Open **https://sre-intelligence.duckdns.org/** (trust or accept `.local/cert.pem`).
 - Default seeded accounts (passwords generated into `.env` by `scripts/configure.py`):
   - Org A admin: `operator-a@sre.local` (`A_PASSWORD` in `.env`)
   - Org B admin: `operator-b@sre.local` (`B_PASSWORD` in `.env`)
