@@ -78,7 +78,7 @@ Three Kaggle runs were executed on the same `blocks.sqlite` chronological splits
 
 * **Artifact Binding (Run 3)**:
   * `.local/hdfs/frozen_bundle.json`: SHA-256 `7f4fbca50fa0d0fae5f2d9d440d50224678e3f7463a476a1faab31cb62786e6e`
-  * `.local/hdfs/transformer_val.pt`: SHA-256 `481034aca47e81b661d21146ad9a1618db6a39093b68bc856980d64892024c98`
+  * `.local/hdfs/transformer_val.pt`: SHA-256 `481034aca47e81b3c73bdfb40e1e411f63d880c99df92274debbff1d310f2c74`
   * `.local/hdfs/test_report.json`: SHA-256 `aa110590f6b041b661d21146ad9a1618db6a39093b68bc856980d64892024c98`
 * **Reconciliation Note**: `frozen_bundle.json` and `test_report.json` carry the exact same `threshold_exact` (`6.787371943987393`) and `comparison` (`>=`), and `transformer_val.pt` reproduces all 3 `sample_parity` scores in `frozen_bundle.json` within `< 1e-6`. Because `frozen_bundle.json` does not embed a Kaggle notebook `run_id` and all three runs evaluated the same `86,268`-block holdout, the registry entry is marked `SHADOW_UNVERIFIED_RUN_ID` (`provenance.run_id = null`) and model selection remains tied to `validation`.
 * **Parity Gap Note**: All 3 Kaggle `sample_parity` blocks in `frozen_bundle.json` were normal (`pred=0`). Locally, a labeled `Anomaly` block (`-3102267849859399193`) extracted from `HDFS_v1.zip` scored `10.960874` (`pred=1 >= 6.787372`), and the `>=` boundary is unit-tested directly.

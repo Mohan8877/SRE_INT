@@ -46,7 +46,10 @@ def _git_revision() -> str:
     env_rev = os.getenv("SOURCE_REVISION", "").strip()
     if env_rev:
         return env_rev
-    return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    try:
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return "unknown"
 
 
 def run_backup_once(

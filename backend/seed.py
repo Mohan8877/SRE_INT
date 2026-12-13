@@ -75,14 +75,16 @@ with psycopg.connect(
             artifact_sha256,bundle_sha256,report_sha256,
             framework,scoring_method,threshold,comparison,metrics,provenance,status
         ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s)
-        ON CONFLICT (model_name,version) DO NOTHING""",
+        ON CONFLICT (model_name,version) DO UPDATE
+        SET artifact_sha256=EXCLUDED.artifact_sha256
+        WHERE model_versions.artifact_sha256='481034aca47e81b661d21146ad9a1618db6a39093b68bc856980d64892024c98'""",
         (
             ver_id,
             reg_id,
             "hdfs-log-sequence-transformer",
             "1.0.0",
             "local://.local/hdfs/transformer_val.pt",
-            "481034aca47e81b661d21146ad9a1618db6a39093b68bc856980d64892024c98",
+            "481034aca47e81b3c73bdfb40e1e411f63d880c99df92274debbff1d310f2c74",
             "7f4fbca50fa0d0fae5f2d9d440d50224678e3f7463a476a1faab31cb62786e6e",
             "aa110590f6b041b661d21146ad9a1618db6a39093b68bc856980d64892024c98",
             "pytorch+drain3",

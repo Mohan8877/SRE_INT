@@ -32,7 +32,7 @@ GitHub Actions should check locked builds, lint/type checks, migrations, unit/in
   - `redis:7.4.2-alpine` (`sha256:02419de7eddf55aa5bcf49efb74e88fa8d931b4d77c07eff8a6b2144472b6952`)
   - `otel/opentelemetry-collector-contrib:0.123.0` (`sha256:e39311df1f3d941923c00da79ac7ba6269124a870ee87e3c3ad24d60f8aee4d2`)
 - **Loaded shadow models (`model_versions`)**:
-  - `hdfs-log-sequence-transformer` v`1.0.0` (`artifact_sha256=481034aca47e81b661d21146ad9a1618db6a39093b68bc856980d64892024c98`, `SHADOW_UNVERIFIED_RUN_ID`)
+  - `hdfs-log-sequence-transformer` v`1.0.0` (`artifact_sha256=481034aca47e81b3c73bdfb40e1e411f63d880c99df92274debbff1d310f2c74`, `SHADOW_UNVERIFIED_RUN_ID`)
   - `orders-api-metric-isolation-forest` v`1.0.0` (`artifact_sha256=b53b15c11c071fc84b63c946c4da1a67deae558925b90b2f29a5aaa2bb719733`, `SHADOW_VERIFIED`)
   - `orders-api-metric-gru-forecaster` v`1.0.0` (`artifact_sha256=ef34a2908e39ac0df273ecdcae9f938d263c7a596e52c674474eaf5eba303aad`, `SHADOW_VERIFIED`)
 

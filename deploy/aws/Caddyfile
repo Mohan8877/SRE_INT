@@ -1,0 +1,8 @@
+{$SRE_DOMAIN} {
+	reverse_proxy https://api:8443 {
+		transport http {
+			tls_trusted_ca_certs /etc/caddy/api-ca.pem
+			tls_server_name localhost
+		}
+	}
+}

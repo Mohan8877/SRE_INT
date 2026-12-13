@@ -151,6 +151,8 @@ docker compose up -d --wait
 - **Model Artifacts**: Mount `.local/hdfs` and `.local/metrics_phase4_v2` read-only into `worker` if shadow ML scoring is desired; otherwise `worker` runs safely with shadow scoring disabled.
 - **Optional Demo Services**: In `compose.yaml`, `checkout`, `cart`, `cart-store`, `currency`, `email`, `payment`, `product-catalog`, `quote`, `shipping`, `flagd`, and `owned-app` (profile `phase2`) are demo/testing workloads. For production hosting, run only `db`, `redis`, `seed` (first-time bootstrap), `api`, `worker`, and optionally `collector`.
 
+- Detailed guide: **[AWS EC2 Deployment Guide (`docs/AWS.md`)](docs/AWS.md)** (`compose.aws.yaml`, `deploy/aws/upload.sh`, `deploy/aws/install.sh`, `deploy/aws/Caddyfile`, `.env.production.example`).
+
 <details>
 <summary>Actionable hosted deployment sequence & required secrets</summary>
 
